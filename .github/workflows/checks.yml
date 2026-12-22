@@ -30,4 +30,18 @@ jobs:
           useradd -m tester
           mkdir -p /tmp/pulse-ci/{config,data,cache,cargo}
           chown -R tester:tester "$GITHUB_WORKSPACE" /tmp/pulse-ci
-          runuser -u tester -- env HOME=/home/tester CARGO_HOME=/tmp/pulse-ci/cargo XDG_CONFIG_HOME=/tmp/pulse-ci/config XDG_DATA_HOME=/tmp/pulse-ci/data XDG_CACHE_HOME=/tmp/pulse-ci/cache sh -c 'make generate && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace'
+          run() {
+            runuser -u tester -- env HOME=/home/tester CARGO_HOME=/tmp/pulse-ci/cargo               XDG_CONFIG_HOME=/tmp/pulse-ci/config XDG_DATA_HOME=/tmp/pulse-ci/data               XDG_CACHE_HOME=/tmp/pulse-ci/cache "$@"
+          }
+          run make generate
+          run cargo clippy --locked --workspace --all-targets -- -D warnings
+          set +e
+          run cargo test --locked --workspace --no-fail-fast > /tmp/pulse-ci/test.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            grep -E "^(test .* FAILED|failures:|---- .* stdout|thread .* panicked|error: test failed|error\[)" /tmp/pulse-ci/test.log | head -80 | while IFS= read -r line; do
+              echo "::error title=Pulse test failure::$line"
+            done
+            exit "$status"
+          fi

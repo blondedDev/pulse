@@ -61,7 +61,11 @@ impl Render for TrackProgressSlider {
         let rem = f32::from(window.rem_size());
         let label_w = rem * 2.6;
         let labels_w = labels_width(rem, show_labels);
-        let slider_w = row_content_width(viewport_w, rem, show_labels) - labels_w;
+        let slider_w = if crate::mini::compact(window) {
+            (viewport_w - labels_w - 40.).max(80.)
+        } else {
+            row_content_width(viewport_w, rem, show_labels) - labels_w
+        };
         let text_secondary = Colors::muted_foreground(cx);
         h_flex()
             .gap_3()

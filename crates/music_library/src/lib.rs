@@ -14,10 +14,9 @@ pub use error::{LibraryError, Result};
 pub use genres::normalize_genres;
 pub use models::{
     Album, AlbumSearchEntry, AlbumSummary, Artist, ArtistGrouping, ArtistSummary, CoverArt,
-    FolderSummary, IntegrityReport, LocalFolder, NewTrack, PlayTally,
-    Playlist, PlaylistSummary, RecentPlay, ListeningStats, StatEntry, ReplayGain,
-    ScanLyrics, ScanTrack, SourceSummary, StoredLyrics, Track, TrackListing, lyrics_source,
-    split_folder_path,
+    FolderSummary, IntegrityReport, ListeningStats, LocalFolder, NewTrack, PlayTally, Playlist,
+    PlaylistSummary, RecentPlay, ReplayGain, ScanLyrics, ScanTrack, SourceSummary, StatEntry,
+    StoredLyrics, Track, TrackListing, lyrics_source, split_folder_path,
 };
 pub use repository::{LibraryRepository, ScanWrite};
 pub use sqlite::{SqliteLibrary, sha256_hex};
@@ -35,15 +34,31 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-        let temp_dir = std::env::temp_dir().join("pulse-music-library");
+        let temp_dir = std::env::temp_dir()
+            .join("pulse-music-library")
+            .join(format!(
+                "test-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let db_path = temp_dir.join(format!(
-            "test-{}-{}.db",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_file(&db_path);
+        let db_path = temp_dir.join("library.db");
         (SqliteLibrary::open_at(&db_path).unwrap(), db_path)
+    }
+
+    #[test]
+    fn unsupported_databases_remain_intact() {
+        for version in [0, 99999] {
+            let path = fresh_db_path();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE precious(x); INSERT INTO precious VALUES(23)")
+                .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let before = std::fs::read(&path).unwrap();
+            assert!(SqliteLibrary::open_at(&path).is_err());
+            assert_eq!(std::fs::read(path).unwrap(), before);
+        }
     }
 
     fn fresh_db_path() -> PathBuf {
@@ -287,7 +302,12 @@ mod tests {
 
         let lib = SqliteLibrary::open_at(&path).unwrap();
 
-        let names: Vec<String> = lib.playlists().unwrap().iter().map(|p| p.name.clone()).collect();
+        let names: Vec<String> = lib
+            .playlists()
+            .unwrap()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
         assert!(
             names.iter().all(|n| !n.eq_ignore_ascii_case("liked")),
             "{names:?}"
@@ -318,8 +338,16 @@ mod tests {
 
         let lib = SqliteLibrary::open_at(&path).unwrap();
 
-        let names: Vec<String> = lib.playlists().unwrap().iter().map(|p| p.name.clone()).collect();
-        assert!(names.is_empty(), "an empty seeded playlist must be gone: {names:?}");
+        let names: Vec<String> = lib
+            .playlists()
+            .unwrap()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert!(
+            names.is_empty(),
+            "an empty seeded playlist must be gone: {names:?}"
+        );
         assert_eq!(
             count_rows(
                 &path,
@@ -525,7 +553,10 @@ mod tests {
             })
             .unwrap();
         session.finish().unwrap();
-        assert!(lib.replaygain(id).unwrap().is_none(), "cleared with the catalog");
+        assert!(
+            lib.replaygain(id).unwrap().is_none(),
+            "cleared with the catalog"
+        );
     }
 
     #[test]
@@ -577,10 +608,7 @@ mod tests {
                 title: Some(format!("T{i}")),
                 ..Default::default()
             };
-            ids.push(
-                lib.upsert_track(&track, None, &[(artist_id, 0)])
-                    .unwrap(),
-            );
+            ids.push(lib.upsert_track(&track, None, &[(artist_id, 0)]).unwrap());
         }
 
         // Reversed, so the answer cannot come back in insertion order by luck.
@@ -987,11 +1015,7 @@ mod tests {
         }
         std::fs::write(dir.join("notes.txt"), b"keep me").unwrap();
         // A copy that died mid-write: the partial and its rollback journal.
-        std::fs::write(
-            dir.join(format!("{}.partial", day("20260201"))),
-            b"junk",
-        )
-        .unwrap();
+        std::fs::write(dir.join(format!("{}.partial", day("20260201"))), b"junk").unwrap();
         std::fs::write(
             dir.join(format!("{}.partial-journal", day("20260201"))),
             b"junk",
@@ -2936,7 +2960,12 @@ mod tests {
         assert_eq!(id_of(&lib, "/music 2/loose/01.flac"), loose);
         assert_eq!(paths(&lib).len(), 4);
         assert_eq!(count_rows(&path, "SELECT COUNT(*) FROM media_items"), 4);
-        assert!(lib.tracks_for_playlist(kept).unwrap().iter().all(|t| t.available));
+        assert!(
+            lib.tracks_for_playlist(kept)
+                .unwrap()
+                .iter()
+                .all(|t| t.available)
+        );
         assert!(lib.tracks_for_playlist(playlist).unwrap()[0].available);
 
         lib.reconcile_local_sources(&folders(&["/music 2"]))
@@ -4377,21 +4406,17 @@ mod tests {
     fn play_tallies_group_case_insensitively_and_honour_since() {
         let (lib, _path) = create_test_db();
         lib.record_play(&a_play_at(true, 100)).unwrap();
-        lib.record_play(
-            &models::NewPlay {
-                artist: "TOOL".into(),
-                title: "pneuma".into(),
-                album: Some("fear inoculum".into()),
-                ..a_play_at(false, 200)
-            },
-        )
+        lib.record_play(&models::NewPlay {
+            artist: "TOOL".into(),
+            title: "pneuma".into(),
+            album: Some("fear inoculum".into()),
+            ..a_play_at(false, 200)
+        })
         .unwrap();
-        lib.record_play(
-            &models::NewPlay {
-                title: "Invincible".into(),
-                ..a_play_at(true, 300)
-            },
-        )
+        lib.record_play(&models::NewPlay {
+            title: "Invincible".into(),
+            ..a_play_at(true, 300)
+        })
         .unwrap();
 
         let all = lib.play_tallies(None).unwrap();
@@ -4454,12 +4479,10 @@ mod tests {
             )
             .unwrap();
         for at in [100, 500] {
-            lib.record_play(
-                &models::NewPlay {
-                    track_id: Some(played),
-                    ..a_play_at(true, at)
-                },
-            )
+            lib.record_play(&models::NewPlay {
+                track_id: Some(played),
+                ..a_play_at(true, at)
+            })
             .unwrap();
         }
 
@@ -4575,10 +4598,7 @@ mod tests {
             .daily_backup(backup::DEFAULT_KEEP_DAILY_BACKUPS)
             .unwrap()
             .expect("a backup is taken once a day");
-        let backup_path = std::path::PathBuf::from(format!(
-            "{}.bak-for-test",
-            path.display()
-        ));
+        let backup_path = std::path::PathBuf::from(format!("{}.bak-for-test", path.display()));
         std::fs::copy(&backup, &backup_path).unwrap();
 
         // Move the library on from the backed-up state.
@@ -4603,17 +4623,36 @@ mod tests {
         assert_eq!(titles, vec!["Before".to_string()]);
 
         // The restore is itself undoable: what it replaced is still on disk.
-        let prefix = format!(
-            "{}.replaced-",
-            path.file_name().unwrap().to_string_lossy()
-        );
+        let prefix = format!("{}.replaced-", path.file_name().unwrap().to_string_lossy());
         let aside: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(&prefix))
             .collect();
-        assert_eq!(aside.len(), 1, "the replaced database must be kept: {aside:?}");
+        assert_eq!(
+            aside.len(),
+            1,
+            "the replaced database must be kept: {aside:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_restore_leaves_current_library_in_place() {
+        let (lib, path) = create_test_db();
+        seed_track(&lib, "Survives", "Album", "Artist");
+        let invalid = path.with_extension("broken");
+        std::fs::write(&invalid, b"not sqlite").unwrap();
+        lib.request_restore(&invalid).unwrap();
+        drop(lib);
+        assert!(SqliteLibrary::open_at(&path).is_err());
+        assert_eq!(
+            SqliteLibrary::open_at(&path)
+                .unwrap()
+                .track_count()
+                .unwrap(),
+            1
+        );
     }
 
     #[test]

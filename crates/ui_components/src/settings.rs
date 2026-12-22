@@ -1,6 +1,5 @@
 //! A small, self-contained settings widget: a top tab bar (one tab per page)
-//! over a scrollable content area. Deliberately minimal — no search box, no
-//! category sidebar — so the consuming app fully controls the contents.
+//! above a scrollable content area. Search matches labels and descriptions across pages.
 //!
 //! Hierarchy:
 //!
@@ -19,9 +18,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Axis, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point,
-    prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Axis, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, point, prelude::FluentBuilder, px,
 };
 use gpui_component::{
     ActiveTheme, StyledExt,
@@ -203,9 +202,11 @@ impl SettingGroup {
                                 .child(description),
                         )
                     })
-                    .children(self.items.iter().map(|item| {
-                        div().w_full().child(item.render(window, cx))
-                    })),
+                    .children(
+                        self.items
+                            .iter()
+                            .map(|item| div().w_full().child(item.render(window, cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -235,6 +236,8 @@ impl SettingPage {
 /// Persistent state for the widget: which tab is active and the content scroll
 /// position. Held via [`Window::use_keyed_state`] so it survives re-renders.
 struct SettingsState {
+    input: Entity<gpui_component::input::InputState>,
+    _input: gpui::Subscription,
     active: usize,
     scroll: ScrollHandle,
     request: u64,
@@ -286,10 +289,30 @@ impl Settings {
 impl RenderOnce for Settings {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state: Entity<SettingsState> =
-            window.use_keyed_state(self.id.clone(), cx, |_, _| SettingsState {
-                active: self.initial_page,
-                scroll: ScrollHandle::new(),
-                request: self.request.wrapping_sub(1),
+            window.use_keyed_state(self.id.clone(), cx, |window, cx| {
+                let input = cx.new(|cx| {
+                    gpui_component::input::InputState::new(window, cx)
+                        .placeholder("Search all settings…")
+                });
+                let sub = cx.subscribe(
+                    &input,
+                    |state: &mut SettingsState,
+                     _,
+                     event: &gpui_component::input::InputEvent,
+                     cx| {
+                        if matches!(event, gpui_component::input::InputEvent::Change) {
+                            state.scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
+                    },
+                );
+                SettingsState {
+                    input,
+                    _input: sub,
+                    active: self.initial_page,
+                    scroll: ScrollHandle::new(),
+                    request: self.request.wrapping_sub(1),
+                }
             });
         if state.read(cx).request != self.request {
             let anchored = self.initial_anchor.as_ref().and_then(|anchor| {
@@ -344,21 +367,54 @@ impl RenderOnce for Settings {
                 }
             });
 
-        let groups = self
-            .pages
-            .get(active)
-            .map(|page| {
-                page.groups
-                    .iter()
-                    .map(|g| g.render(window, cx))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let input = state.read(cx).input.clone();
+        let query = input.read(cx).value().trim().to_lowercase();
+        let groups = if query.is_empty() {
+            self.pages
+                .get(active)
+                .map(|page| {
+                    page.groups
+                        .iter()
+                        .map(|g| g.render(window, cx))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            let matches = |label: &SharedString| label.to_lowercase().contains(&query);
+            let mut groups = Vec::new();
+            for page in &self.pages {
+                for group in &page.groups {
+                    let mut group = group.clone();
+                    if !matches(&page.title)
+                        && !group.title.as_ref().is_some_and(matches)
+                        && !group.description.as_ref().is_some_and(matches)
+                    {
+                        group.items.retain(|item| {
+                            matches(&item.label) || item.description.as_ref().is_some_and(matches)
+                        });
+                        if group.items.is_empty() {
+                            continue;
+                        }
+                    }
+                    groups.push(group.render(window, cx));
+                }
+            }
+            if groups.is_empty() {
+                groups.push(div().child("No matching settings").into_any_element());
+            }
+            groups
+        };
 
         v_flex()
             .id(self.id.clone())
             .size_full()
-            .child(tab_bar)
+            .child(
+                div()
+                    .px_4()
+                    .py_1()
+                    .child(gpui_component::input::Input::new(&input)),
+            )
+            .when(query.is_empty(), |view| view.child(tab_bar))
             .child(
                 // `vertical_scrollbar` is only implemented for `Div`, so it goes on
                 // this plain (non-stateful) outer container; the inner stateful child

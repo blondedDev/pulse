@@ -19,8 +19,8 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::audio_settings::AudioSettings;
 use crate::acquire::{AcquireEvent, AcquirePanel, OpenAcquire};
+use crate::audio_settings::AudioSettings;
 use crate::command_palette::{
     CommandPalette, CommandPaletteEvent, PaletteAction, ToggleCommandPalette,
 };
@@ -30,8 +30,8 @@ use crate::cover_skin::CoverSkin;
 use crate::cover_volume::CoverVolume;
 use crate::footer::{Footer, ToggleLyricsEvent, ToggleQueueEvent};
 use crate::keyboard_shortcuts::{
-    ExitCoverMode, NextTrack, PlayNextHovered, PlayPause, PreviousTrack, SeekBackward, SeekForward,
-    ToggleCoverMode, ToggleLyricsPanel, ToggleQueuePanel, ToggleShuffle, CycleRepeat, VolumeDown,
+    CycleRepeat, ExitCoverMode, NextTrack, PlayNextHovered, PlayPause, PreviousTrack, SeekBackward,
+    SeekForward, ToggleCoverMode, ToggleLyricsPanel, ToggleQueuePanel, ToggleShuffle, VolumeDown,
     VolumeUp,
 };
 use crate::library_service::LibraryEvent;
@@ -104,6 +104,7 @@ pub struct MainView {
     folder_sort_open: bool,
     current_tab: LibraryRootTab,
     show_settings: bool,
+    sidebar: bool,
     cover_mode: bool,
     cover_mode_view: Entity<CoverModeView>,
     cover_backdrop: Entity<CoverBackdrop>,
@@ -185,6 +186,12 @@ impl MainView {
                     if let Some(tab) = view.current_tab() {
                         this.current_tab = tab;
                     }
+                    let target = view.session_target();
+                    let scroll = view.active_scroll(cx);
+                    cx.global_mut::<SettingsStore>().scroll = scroll;
+                    let session = &mut cx.global_mut::<SettingsStore>().settings.session;
+                    session.tab = Some(this.current_tab);
+                    session.target = target;
                     this.clear_search(window, cx);
                     cx.notify();
                 }
@@ -205,6 +212,7 @@ impl MainView {
             move |this: &mut MainView, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let query = this.search_input.read(cx).value().to_string();
+                    cx.global_mut::<SettingsStore>().settings.session.filter=query.clone();
                     library_view.update(cx, |v, cx| v.apply_search(&query, cx));
                 }
                 InputEvent::Blur
@@ -313,7 +321,8 @@ impl MainView {
                 .step(1.)
                 .default_value(saved_bass_strength)
         });
-        let bass_strength_slider_observe = cx.observe(&bass_strength_slider, |_, _, cx| cx.notify());
+        let bass_strength_slider_observe =
+            cx.observe(&bass_strength_slider, |_, _, cx| cx.notify());
         let bass_strength_slider_subscription =
             cx.subscribe(&bass_strength_slider, |_, _, event: &SliderEvent, cx| {
                 let SliderEvent::Change(value) = event else {
@@ -685,15 +694,37 @@ impl MainView {
         let updater = cx.global::<crate::services::Services>().updater.clone();
         let updater_observe = cx.observe(&updater, |_, _, cx| cx.notify());
 
+        let session = cx.global::<SettingsStore>().settings.session.clone();
         let startup_tab = {
             let settings = cx.global::<crate::settings_store::SettingsStore>();
-            LibraryRootTab::resolve_startup(settings.startup_tab(), settings)
+            session
+                .tab
+                .filter(|tab| tab.is_available(settings))
+                .unwrap_or_else(|| {
+                    LibraryRootTab::resolve_startup(settings.startup_tab(), settings)
+                })
         };
         // Pick the startup tab before the first render so the window never opens
         // on Albums and then jumps to the saved tab.
         library_view.update(cx, |view, cx| view.select_tab(startup_tab, window, cx));
 
-        Self {
+        if let Some(target) = session.target
+            && session.tab == Some(startup_tab)
+        {
+            library_view.update(cx, |view, cx| view.resume_target(target, window, cx));
+        }
+        let scroll = library_view.read(cx).active_scroll(cx);
+        cx.global_mut::<SettingsStore>().scroll = scroll.clone();
+        cx.observe_window_bounds(window, |_, window, cx| {
+            if !crate::mini::compact(window) && !window.is_maximized() && !window.is_fullscreen() {
+                let size = window.viewport_size();
+                cx.global_mut::<SettingsStore>().settings.session.window =
+                    Some((size.width.into(), size.height.into()));
+            }
+        })
+        .detach();
+        let mut main = Self {
+            sidebar: session.sidebar,
             audio_settings: cx.new(|cx| AudioSettings::new(window, cx)),
             library_view,
             footer,
@@ -773,7 +804,37 @@ impl MainView {
             _sleep_timer_observe: sleep_timer_observe,
             _sleep_timer_controls_observe: sleep_timer_controls_observe,
             focus_handle,
+        };
+        main.set_cover_mode(session.cover, cx);
+        main.set_lyrics_panel(session.lyrics, cx);
+        main.set_queue_panel(session.queue, cx);
+        if !session.filter.is_empty() {
+            let search = main.search_input.clone();
+            window.on_next_frame(move |window, cx| {
+                search.update(cx, |s, cx| s.set_value(session.filter, window, cx))
+            });
         }
+        if let Some(scroll) = scroll
+            && session.scroll_y < 0.
+        {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    scroll.set_offset(gpui::point(px(0.), px(session.scroll_y)));
+                    window.refresh();
+                })
+            });
+        }
+        main
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar = !self.sidebar;
+        if self.sidebar {
+            self.set_lyrics_panel(false, cx);
+            self.set_queue_panel(false, cx);
+        }
+        cx.global_mut::<SettingsStore>().settings.session.sidebar = self.sidebar;
+        cx.notify();
     }
 
     fn clear_search(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -860,6 +921,7 @@ impl MainView {
             return;
         }
         self.cover_mode = on;
+        cx.global_mut::<SettingsStore>().settings.session.cover = on;
         self.cover_mode_view
             .update(cx, |view, cx| view.set_active(on, cx));
         if !on {
@@ -873,6 +935,7 @@ impl MainView {
             return;
         }
         self.show_queue = show;
+        cx.global_mut::<SettingsStore>().settings.session.queue = show;
         self.queue_view.update(cx, |qv, _| qv.set_visible(show));
         if show {
             self.queue_closing = false;
@@ -912,6 +975,7 @@ impl MainView {
             return;
         }
         self.show_lyrics = show;
+        cx.global_mut::<SettingsStore>().settings.session.lyrics = show;
         self.lyrics_view
             .update(cx, |lv, cx| lv.set_visible(show, cx));
         if show {
@@ -965,7 +1029,8 @@ impl MainView {
         self.focus_handle.focus(window, cx);
     }
 
-    fn on_toggle_command_palette(&mut self,
+    fn on_toggle_command_palette(
+        &mut self,
         _: &ToggleCommandPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -979,7 +1044,8 @@ impl MainView {
     /// only one may be open: two stacked inputs would make Escape close the
     /// wrong one and leave the other holding focus.
     fn on_open_acquire(&mut self, _: &OpenAcquire, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_palette.update(cx, |palette, cx| palette.close(cx));
+        self.command_palette
+            .update(cx, |palette, cx| palette.close(cx));
         self.acquire_panel
             .update(cx, |panel, cx| panel.toggle(window, cx));
         cx.notify();
@@ -994,6 +1060,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            CommandPaletteEvent::OpenAlbum(_)
+                | CommandPaletteEvent::OpenArtist { .. }
+                | CommandPaletteEvent::OpenPlaylist(_)
+        ) {
+            self.close_screens();
+            self.leave_overlays(window, cx);
+        }
         match event {
             // The palette had focus while it was open; hand it back, or Space and
             // the arrows stay dead until the window is clicked.
@@ -1001,7 +1076,26 @@ impl MainView {
                 self.focus_handle.focus(window, cx);
             }
             CommandPaletteEvent::PlayTrack { track_id, album_id } => {
-                self.play_palette_track(*track_id, *album_id, cx);
+                self.play_palette_track(*track_id, *album_id, window, cx);
+            }
+            CommandPaletteEvent::QueueTrack(id) => {
+                if let Some(track) = cx
+                    .global::<crate::services::Services>()
+                    .library
+                    .tracks_by_ids(&[*id])
+                    .pop()
+                {
+                    let title = track.title.clone();
+                    if crate::track_list::play_tracks_next(vec![std::rc::Rc::new(track)], cx) > 0 {
+                        crate::track_list::toast_playing_next(window, &title, cx);
+                    } else {
+                        crate::error_bridge::push_background_error(
+                            cx,
+                            "Play next",
+                            "Already queued or unavailable",
+                        );
+                    }
+                }
             }
             CommandPaletteEvent::OpenAlbum(album_id) => {
                 self.library_view
@@ -1011,8 +1105,9 @@ impl MainView {
                 artist_id,
                 from_track,
             } => {
-                self.library_view
-                    .update(cx, |view, cx| view.navigate_to_artist(*artist_id, *from_track, cx));
+                self.library_view.update(cx, |view, cx| {
+                    view.navigate_to_artist(*artist_id, *from_track, cx)
+                });
             }
             CommandPaletteEvent::OpenPlaylist(id) => {
                 self.library_view
@@ -1023,6 +1118,29 @@ impl MainView {
                 PaletteAction::ToggleLyrics => self.set_lyrics_panel(!self.show_lyrics, cx),
                 PaletteAction::ToggleCoverMode => self.set_cover_mode(!self.cover_mode, cx),
                 PaletteAction::OpenSettings => self.open_settings(0, window, cx),
+                PaletteAction::Mini => crate::mini::toggle(window, cx),
+                PaletteAction::Sidebar => self.toggle_sidebar(cx),
+                PaletteAction::LibrarySettings => {
+                    self.open_settings(self.settings_pages.library, window, cx)
+                }
+                PaletteAction::PlaybackSettings => {
+                    self.open_settings(self.settings_pages.playback, window, cx)
+                }
+                PaletteAction::AdvancedSettings => {
+                    self.open_settings(self.settings_pages.advanced, window, cx)
+                }
+                PaletteAction::RevealFile => {
+                    let file = cx
+                        .global::<crate::services::Services>()
+                        .playback_queue
+                        .borrow()
+                        .current_track()
+                        .and_then(|track| track.own_file().map(std::path::PathBuf::from));
+                    if let Some(file) = file.and_then(|p| p.parent().map(std::path::Path::to_owned))
+                    {
+                        let _ = std::process::Command::new("xdg-open").arg(file).spawn();
+                    }
+                }
                 PaletteAction::AcquireMusic => {
                     self.on_open_acquire(&OpenAcquire, window, cx);
                 }
@@ -1035,14 +1153,20 @@ impl MainView {
     /// same context you get by clicking it in the album view. A track with no
     /// album, or one whose album has since gone, plays on its own rather than
     /// silently doing nothing.
-    fn play_palette_track(&mut self, track_id: i64, album_id: Option<i64>, cx: &mut Context<Self>) {
+    fn play_palette_track(
+        &mut self,
+        track_id: i64,
+        album_id: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let library = cx.global::<crate::services::Services>().library.clone();
         let album_tracks = album_id
             .map(|id| library.tracks_for_album(id))
             .unwrap_or_default();
         let (tracks, index) = match album_tracks.iter().position(|t| t.id == track_id) {
             Some(index) => (album_tracks, index),
-            None => match library.all_tracks().into_iter().find(|t| t.id == track_id) {
+            None => match library.tracks_by_ids(&[track_id]).pop() {
                 Some(track) => (vec![track], 0),
                 None => return,
             },
@@ -1050,17 +1174,34 @@ impl MainView {
         let tracks: Vec<std::rc::Rc<music_library::Track>> =
             tracks.into_iter().map(std::rc::Rc::new).collect();
         let source_name = album_id.and_then(|id| library.album_title(id));
-        crate::track_list::replace_queue_and_play(
+        crate::track_list::play_replacing_queue(
             tracks,
             index,
             crate::playback_queue::QueueSource::Unknown,
             source_name.map(gpui::SharedString::from),
+            window,
             cx,
         );
     }
 
-    fn on_exit_cover_mode(&mut self, _: &ExitCoverMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cover_mode {
+    fn on_exit_cover_mode(
+        &mut self,
+        _: &ExitCoverMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_settings {
+            self.close_screens();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.folder_sort_open {
+            self.folder_sort_open = false;
+            cx.notify();
+        } else if self.show_queue {
+            self.set_queue_panel(false, cx);
+        } else if self.show_lyrics {
+            self.set_lyrics_panel(false, cx);
+        } else if self.cover_mode {
             self.set_cover_mode(false, cx);
         } else {
             cx.propagate();
@@ -1141,6 +1282,26 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::mini::compact(window) {
+            return div()
+                .size_full()
+                .key_context(crate::keyboard_shortcuts::CONTEXT)
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(
+                    |_, _: &crate::keyboard_shortcuts::ToggleMini, window, cx| {
+                        crate::mini::toggle(window, cx)
+                    },
+                ))
+                .on_action(cx.listener(Self::on_play_pause))
+                .on_action(cx.listener(Self::on_previous_track))
+                .on_action(cx.listener(Self::on_next_track))
+                .on_action(cx.listener(Self::on_volume_up))
+                .on_action(cx.listener(Self::on_volume_down))
+                .on_action(cx.listener(Self::on_seek_backward))
+                .on_action(cx.listener(Self::on_seek_forward))
+                .child(crate::mini::content(self.footer.read(cx), cx))
+                .into_any_element();
+        }
         let entity_id = cx.entity_id();
         let show_settings = self.show_settings;
         let show_screen = show_settings;
@@ -1216,89 +1377,102 @@ impl Render for MainView {
         let folders_enabled = settings.folders_enabled();
         let scale = settings.font_scale().ui_scale();
 
+        let sidebar = self.sidebar
+            && !show_screen
+            && (window.viewport_size().width >= px(1200.) || !self.show_queue && !self.show_lyrics);
+        let failed = settings.save_failure.clone();
         let left_group = div()
             .flex_1()
             .flex()
             .items_center()
             .h_full()
             .gap_1()
+            .when(!show_screen, |d| {
+                d.child(
+                    Button::new("sidebar-toggle")
+                        .small()
+                        .ghost()
+                        .label("Library")
+                        .tooltip("Toggle library · Ctrl+B")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                )
+            })
             .when(has_back, |d| {
                 d.child(back_button(foreground, muted, scale, cx))
                     .when(is_folder_level && !show_screen, |d| {
-                        d.child(folder_sort_button(
-                            self.folder_sort_open,
+                        d.child(folder_sort_button(self.folder_sort_open, scale, cx))
+                    })
+            })
+            .when(
+                !has_back && !sidebar && window.viewport_size().width >= px(960.),
+                |d| {
+                    d.when(albums_enabled, |d| {
+                        d.child(tab_icon_button(
+                            "tab_albums",
+                            "icons/s1-albums.svg",
+                            active_tab == Some(LibraryRootTab::Albums),
+                            LibraryRootTab::Albums,
+                            tab_colors,
                             scale,
                             cx,
                         ))
                     })
-            })
-            .when(!has_back, |d| {
-                d.when(albums_enabled, |d| {
-                    d.child(tab_icon_button(
-                        "tab_albums",
-                        "icons/s1-albums.svg",
-                        active_tab == Some(LibraryRootTab::Albums),
-                        LibraryRootTab::Albums,
+                    .when(artists_enabled, |d| {
+                        d.child(tab_icon_button(
+                            "tab_artists",
+                            "icons/s1-artists.svg",
+                            active_tab == Some(LibraryRootTab::Artists),
+                            LibraryRootTab::Artists,
+                            tab_colors,
+                            scale,
+                            cx,
+                        ))
+                    })
+                    .child(tab_icon_button(
+                        "tab_all_tracks",
+                        "icons/s1-tracks.svg",
+                        active_tab == Some(LibraryRootTab::AllTracks),
+                        LibraryRootTab::AllTracks,
                         tab_colors,
                         scale,
                         cx,
                     ))
-                })
-                .when(artists_enabled, |d| {
-                    d.child(tab_icon_button(
-                        "tab_artists",
-                        "icons/s1-artists.svg",
-                        active_tab == Some(LibraryRootTab::Artists),
-                        LibraryRootTab::Artists,
-                        tab_colors,
-                        scale,
-                        cx,
-                    ))
-                })
-                .child(tab_icon_button(
-                    "tab_all_tracks",
-                    "icons/s1-tracks.svg",
-                    active_tab == Some(LibraryRootTab::AllTracks),
-                    LibraryRootTab::AllTracks,
-                    tab_colors,
-                    scale,
-                    cx,
-                ))
-                .when(folders_enabled, |d| {
-                    d.child(tab_icon_button(
-                        "tab_folders",
-                        "icons/s1-folder.svg",
-                        active_tab == Some(LibraryRootTab::Folders),
-                        LibraryRootTab::Folders,
-                        tab_colors,
-                        scale,
-                        cx,
-                    ))
-                })
-                .when(playlists_enabled, |d| {
-                    d.child(tab_icon_button(
-                        "tab_playlists",
-                        "icons/s1-playlists.svg",
-                        active_tab == Some(LibraryRootTab::Playlists),
-                        LibraryRootTab::Playlists,
-                        tab_colors,
-                        scale,
-                        cx,
-                    ))
-                })
-                .when(rewind_enabled, |d| {
-                    d.child(tab_icon_button(
-                        "tab_rewind",
-                        "icons/s1-rewind.svg",
-                        active_tab == Some(LibraryRootTab::Rewind),
-                        LibraryRootTab::Rewind,
-                        tab_colors,
-                        scale,
-                        cx,
-                    ))
-                })
-                .child(cover_mode_button(cover_mode, tab_colors, scale, cx))
-            })
+                    .when(folders_enabled, |d| {
+                        d.child(tab_icon_button(
+                            "tab_folders",
+                            "icons/s1-folder.svg",
+                            active_tab == Some(LibraryRootTab::Folders),
+                            LibraryRootTab::Folders,
+                            tab_colors,
+                            scale,
+                            cx,
+                        ))
+                    })
+                    .when(playlists_enabled, |d| {
+                        d.child(tab_icon_button(
+                            "tab_playlists",
+                            "icons/s1-playlists.svg",
+                            active_tab == Some(LibraryRootTab::Playlists),
+                            LibraryRootTab::Playlists,
+                            tab_colors,
+                            scale,
+                            cx,
+                        ))
+                    })
+                    .when(rewind_enabled, |d| {
+                        d.child(tab_icon_button(
+                            "tab_rewind",
+                            "icons/s1-rewind.svg",
+                            active_tab == Some(LibraryRootTab::Rewind),
+                            LibraryRootTab::Rewind,
+                            tab_colors,
+                            scale,
+                            cx,
+                        ))
+                    })
+                    .child(cover_mode_button(cover_mode, tab_colors, scale, cx))
+                },
+            )
             // The folder tab's own view options. At the roots level there is no
             // Back button to sit beside, so this follows the tabs instead; at a
             // folder level it lands next to the sort control.
@@ -1313,6 +1487,16 @@ impl Render for MainView {
             .justify_end()
             .gap_2()
             .h_full()
+            .when(!show_screen, |d| {
+                d.child(
+                    Button::new("mini-player")
+                        .small()
+                        .ghost()
+                        .label("Mini")
+                        .tooltip("Mini player · Ctrl+M")
+                        .on_click(|_, window, cx| crate::mini::toggle(window, cx)),
+                )
+            })
             .when(!show_screen, |d| d.child(settings_gear_button(scale, cx)))
             .child(self.audio_settings.clone());
 
@@ -1381,6 +1565,17 @@ impl Render for MainView {
                     .pr_2()
                     .bg(bar_bg)
                     .child(left_group)
+                    .when(cover_mode && !show_screen, |d| {
+                        d.child(
+                            Button::new("global-search")
+                                .small()
+                                .ghost()
+                                .label("Search music   Ctrl+K")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.command_palette.update(cx, |p, cx| p.open(window, cx))
+                                })),
+                        )
+                    })
                     .when(!show_screen && !cover_mode, |d| {
                         d.child(
                             div().w(px(260.)).child(
@@ -1400,6 +1595,86 @@ impl Render for MainView {
                     .flex()
                     .when(!has_backdrop, |d| d.bg(background))
                     .when(veil_content, |d| d.bg(panel_bg))
+                    .when(sidebar, |d| {
+                        let mut nav = v_flex()
+                            .id("library-sidebar")
+                            .overflow_y_scroll()
+                            .flex_shrink_0()
+                            .w(gpui::rems(11.))
+                            .gap(ui_components::tokens::SPACE_XS)
+                            .p_2()
+                            .bg(Colors::group_box(cx));
+                        for (id, tab) in [
+                            ("Albums", LibraryRootTab::Albums),
+                            ("Artists", LibraryRootTab::Artists),
+                            ("All tracks", LibraryRootTab::AllTracks),
+                            ("Folders", LibraryRootTab::Folders),
+                            ("Playlists", LibraryRootTab::Playlists),
+                            ("Rewind", LibraryRootTab::Rewind),
+                        ] {
+                            if !tab.is_available(cx.global::<SettingsStore>()) {
+                                continue;
+                            }
+                            nav = nav.child(
+                                Button::new(id)
+                                    .ghost()
+                                    .w_full()
+                                    .justify_start()
+                                    .label(id)
+                                    .when(active_tab == Some(tab), |b| {
+                                        b.bg(Colors::list_active(cx))
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.leave_overlays(window, cx);
+                                        this.library_view
+                                            .update(cx, |v, cx| v.select_tab(tab, window, cx));
+                                    })),
+                            );
+                        }
+                        nav = nav.child(
+                            Button::new("now-playing")
+                                .ghost()
+                                .label("Now playing")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.set_cover_mode(true, cx)),
+                                ),
+                        );
+                        nav = nav.child(
+                            div()
+                                .px_2()
+                                .pt_3()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Discover"),
+                        );
+                        let mut filters = vec![
+                            ("Recently added", "is:new"),
+                            ("Recently played", "is:recent"),
+                            ("Most played", "is:popular"),
+                            ("Unplayed", "is:unplayed"),
+                            ("Rediscover", "is:forgotten"),
+                        ];
+                        for saved in &cx.global::<SettingsStore>().settings.session.smart {
+                            filters.push((saved, saved));
+                        }
+                        for (i, (name, rule)) in filters.iter().enumerate() {
+                            let query = rule.to_string();
+                            nav = nav.child(
+                                Button::new(("discover", i))
+                                    .small()
+                                    .ghost()
+                                    .w_full()
+                                    .justify_start()
+                                    .label(name.to_string())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.command_palette.update(cx, |p, cx| {
+                                            p.open_query(query.clone(), window, cx)
+                                        });
+                                    })),
+                            );
+                        }
+                        d.child(nav)
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1412,9 +1687,7 @@ impl Render for MainView {
                                 crate::animations::rise_in(
                                     crate::animations::AnimationKind::CoverMode,
                                     ("cover-fade", current_track_key(cx)),
-                                    div()
-                                        .size_full()
-                                        .child(self.cover_mode_view.clone()),
+                                    div().size_full().child(self.cover_mode_view.clone()),
                                     10.0,
                                     cx,
                                 )
@@ -1425,12 +1698,14 @@ impl Render for MainView {
                                 crate::animations::rise_in(
                                     crate::animations::AnimationKind::SettingsOpen,
                                     ("settings-open", self.settings_page_request),
-                                    div().size_full().child(crate::settings_view::settings_widget(
-                                        self.settings_pages.pages.clone(),
-                                        self.settings_page_ix,
-                                        self.settings_anchor.clone(),
-                                        self.settings_page_request,
-                                    )),
+                                    div()
+                                        .size_full()
+                                        .child(crate::settings_view::settings_widget(
+                                            self.settings_pages.pages.clone(),
+                                            self.settings_page_ix,
+                                            self.settings_anchor.clone(),
+                                            self.settings_page_request,
+                                        )),
                                     8.0,
                                     cx,
                                 )
@@ -1494,7 +1769,8 @@ impl Render for MainView {
                                     } else {
                                         "lyrics-slide-in"
                                     },
-                                    Animation::new(crate::animations::panel_slide(cx)).with_easing(ease_out_quint()),
+                                    Animation::new(crate::animations::panel_slide(cx))
+                                        .with_easing(ease_out_quint()),
                                     move |this, delta| {
                                         let factor = if closing { 1.0 - delta } else { delta };
                                         this.w(px(lyrics_width * factor))
@@ -1547,7 +1823,8 @@ impl Render for MainView {
                                     } else {
                                         "queue-slide-in"
                                     },
-                                    Animation::new(crate::animations::panel_slide(cx)).with_easing(ease_out_quint()),
+                                    Animation::new(crate::animations::panel_slide(cx))
+                                        .with_easing(ease_out_quint()),
                                     move |this, delta| {
                                         let factor = if closing { 1.0 - delta } else { delta };
                                         this.w(px(queue_width * factor))
@@ -1572,6 +1849,21 @@ impl Render for MainView {
                     .overflow_hidden()
                     .key_context(crate::keyboard_shortcuts::CONTEXT)
                     .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(
+                        |this, _: &crate::keyboard_shortcuts::ToggleSidebar, _, cx| {
+                            this.toggle_sidebar(cx)
+                        },
+                    ))
+                    .on_action(cx.listener(
+                        |_, _: &crate::keyboard_shortcuts::ToggleMini, window, cx| {
+                            crate::mini::toggle(window, cx)
+                        },
+                    ))
+                    .on_action(
+                        cx.listener(|_, _: &crate::keyboard_shortcuts::UndoQueue, _, cx| {
+                            crate::services::undo_queue(cx)
+                        }),
+                    )
                     .on_action(cx.listener(Self::on_seek_forward))
                     .on_action(cx.listener(Self::on_seek_backward))
                     .on_action(cx.listener(Self::on_next_track))
@@ -1590,15 +1882,35 @@ impl Render for MainView {
                     .on_action(cx.listener(Self::on_open_acquire))
                     .on_action(cx.listener(Self::on_play_next_hovered))
                     .when(show_chrome, |d| d.child(header_bar))
+                    .when_some(failed, |d, error| {
+                        d.child(
+                            h_flex()
+                                .px_3()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(Colors::danger(cx))
+                                        .child(format!("Settings not saved: {error}")),
+                                )
+                                .child(Button::new("retry-save").small().label("Retry").on_click(
+                                    |_, _, cx| {
+                                        if let Err(err) = cx.global::<SettingsStore>().save() {
+                                            crate::settings_store::notify_save_error(cx, err);
+                                        }
+                                    },
+                                )),
+                        )
+                    })
                     .child(middle)
                     .when(show_chrome, |d| {
-                    d.child(crate::animations::fade_in(
-                        crate::animations::AnimationKind::TrackChange,
-                        ("footer-fade", current_track_key(cx)),
-                        footer_bar,
-                        cx,
-                    ))
-                })
+                        d.child(crate::animations::fade_in(
+                            crate::animations::AnimationKind::TrackChange,
+                            ("footer-fade", current_track_key(cx)),
+                            footer_bar,
+                            cx,
+                        ))
+                    })
             })
             .child({
                 let entity = cx.entity();
@@ -1625,6 +1937,7 @@ impl Render for MainView {
             .child(self.playlist_popup.clone())
             .child(self.command_palette.clone())
             .child(self.acquire_panel.clone())
+            .into_any_element()
     }
 }
 
@@ -1675,11 +1988,7 @@ fn folder_sort_button(open: bool, scale: f32, cx: &mut Context<MainView>) -> imp
                 .rounded_full()
                 .w(px(40. * scale))
                 .h(px(40. * scale))
-                .icon(
-                    Icon::default()
-                        .path("icons/sort.svg")
-                        .size(px(20. * scale)),
-                )
+                .icon(Icon::default().path("icons/sort.svg").size(px(20. * scale)))
                 .tooltip(tr().sort_folders.clone()),
         )
         .content(move |_state, _window, pop_cx| {
@@ -1831,6 +2140,11 @@ fn back_button(
 ) -> impl IntoElement {
     div()
         .id("back_button")
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label("Back")
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
         .size(px(36. * scale))
         .flex()
         .items_center()
@@ -1873,6 +2187,16 @@ fn tab_icon_button(
 
     div()
         .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label(format!("{tab:?}"))
+        .aria_toggled(if active {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
         .size(px(36. * scale))
         .flex()
         .items_center()
@@ -1904,6 +2228,11 @@ fn cover_chrome_button(
 
     div()
         .id("cover_chrome_toggle")
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label(tr().full_screen.clone())
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
         .absolute()
         .top(px(12.))
         .left(px(12.))
@@ -1938,6 +2267,11 @@ fn cover_mode_button(
 
     div()
         .id("tab_cover_mode")
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label("Now playing")
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
         .size(px(36. * scale))
         .flex()
         .items_center()

@@ -7,7 +7,7 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
     div, img, px,
 };
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{WindowExt, button::Button, h_flex, v_flex};
 
 use crate::library_service::LibraryEvent;
 use crate::settings_store::{NowPlayingDetails, SettingsStore};
@@ -231,7 +231,72 @@ impl NowPlaying {
         };
         match details {
             NowPlayingDetails::Specs => (!self.specs.is_empty()).then(|| {
+                let specs = self.specs.clone();
                 div()
+                    .id("audio-inspector")
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.bg(Colors::list_active(cx)))
+                    .cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label("Audio details")
+                    .on_click(move |_, window, cx| {
+                        let services = cx.global::<Services>();
+                        let Some(track) = services.playback_queue.borrow().current_track().cloned()
+                        else {
+                            return;
+                        };
+                        let device = services.output.selected_device_name();
+                        let mode = if services.output.is_exclusive() {
+                            "Exclusive"
+                        } else {
+                            "Shared"
+                        };
+                        let gain = cx.global::<SettingsStore>().settings.replaygain;
+                        let summary = format!("{mode} · {device} · ReplayGain: {gain:?}");
+                        let specs = specs.clone();
+                        window.open_dialog(cx, move |dialog, _, _| {
+                            let file = track.path.clone();
+                            let path = file.clone();
+                            dialog.title("Audio details").child(
+                                v_flex()
+                                    .gap_3()
+                                    .child(specs.clone())
+                                    .child(summary.clone())
+                                    .child(div().text_xs().child(file.clone()))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("copy-track-path")
+                                                    .label("Copy path")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                file.clone(),
+                                                            ),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("reveal-track")
+                                                    .label("Open folder")
+                                                    .on_click(move |_, _, _| {
+                                                        if let Some(parent) =
+                                                            std::path::Path::new(&path).parent()
+                                                        {
+                                                            let _ = std::process::Command::new(
+                                                                "xdg-open",
+                                                            )
+                                                            .arg(parent)
+                                                            .spawn();
+                                                        }
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                        });
+                    })
                     .max_w(px(max_w))
                     .text_xs()
                     .text_color(muted_fg)

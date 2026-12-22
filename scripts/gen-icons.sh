@@ -3,12 +3,13 @@
 # Generate the application icons from web/public/pulse.svg.
 #
 # Outputs into crates/ui_resources/assets/app-icon/:
-#   32x32.png 128x128.png 128x128@2x.png icon.png
+#   32x32.png 128x128.png 128x128@2x.png 256x256.png icon.png
+# Also refresh the phone remote home-screen icons.
 #
 # Rasterization prefers rsvg-convert or ImageMagick if present. Downscaling
 # prefers ImageMagick too.
 #
-# Re-run this whenever assets/pulse.svg changes.
+# Re-run this whenever web/public/pulse.svg changes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -49,6 +50,12 @@ resize 128  "$OUT/128x128.png"
 resize 256  "$OUT/128x128@2x.png"
 resize 256  "$OUT/256x256.png"
 cp "$master" "$OUT/icon.png"
+
+WEB="$ROOT/web/public"
+resize 192 "$WEB/icon-192.png"
+resize 512 "$WEB/icon-512.png"
+magick "$master" -background '#1f2340' -alpha remove -alpha off -resize 180x180 "$WEB/apple-touch-icon.png"
+magick "$master" -background '#1f2340' -alpha remove -alpha off -resize 512x512 "$WEB/icon-maskable-512.png"
 
 echo "Icons written to $OUT:"
 ls -1 "$OUT"

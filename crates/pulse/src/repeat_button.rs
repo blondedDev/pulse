@@ -45,6 +45,11 @@ impl Render for RepeatButton {
 
         div()
             .id("repeat_button")
+            .focusable()
+            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Repeat: {:?}", mode))
+            .focus_visible(|s| s.border_2().border_color(Colors::primary(cx)))
             .cursor_pointer()
             .size(px(36.))
             .flex()

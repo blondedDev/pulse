@@ -6,15 +6,15 @@
 //! shape as `pipewire_alsa_gate`: one window, what went wrong, and the two
 //! things worth doing about it.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, px,
+    App, AppContext, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, px,
 };
 use gpui_component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
-    h_flex,
-    v_flex,
+    h_flex, v_flex,
 };
 
 use crate::localization::tr;
@@ -37,7 +37,7 @@ pub struct LibraryGate {
 
 impl LibraryGate {
     fn new(error: String, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        let data_dir = crate::paths::data_dir();
+        let data_dir = crate::paths::library_dir();
         let backups_dir = data_dir.as_ref().map(|dir| dir.join("backups"));
         Self {
             error: error.into(),
@@ -95,81 +95,138 @@ impl Render for LibraryGate {
             .overflow_hidden()
             .bg(Colors::title_bar(cx))
             .child(
-                div().size_full().flex().items_center().justify_center().p_4().child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(620.))
-                        .gap_5()
-                        .p_8()
-                        .rounded(px(12.))
-                        .bg(Colors::background(cx))
-                        .border_1()
-                        .border_color(Colors::border(cx))
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Colors::foreground(cx))
-                                        .child(s.library_open_failed_title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(Colors::muted_foreground(cx))
-                                        .child(s.library_open_failed_body.clone()),
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(620.))
+                            .gap_5()
+                            .p_8()
+                            .rounded(px(12.))
+                            .bg(Colors::background(cx))
+                            .border_1()
+                            .border_color(Colors::border(cx))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Colors::foreground(cx))
+                                            .child(s.library_open_failed_title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(Colors::muted_foreground(cx))
+                                            .child(s.library_open_failed_body.clone()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(6.))
+                                    .bg(Colors::muted(cx))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(Colors::foreground(cx))
+                                            .child(self.error.clone()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .w_full()
+                                    .child(path_row(
+                                        s.library_open_failed_database.clone(),
+                                        self.data_dir.clone(),
+                                        "library-gate-data",
+                                        cx,
+                                    ))
+                                    .child(path_row(
+                                        s.library_open_failed_backups.clone(),
+                                        self.backups_dir.clone(),
+                                        "library-gate-backups",
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(Colors::muted_foreground(cx))
+                                    .child(s.library_open_failed_hint.clone()),
+                            )
+                            .when_some(
+                                crate::legacy_migration::conflict(),
+                                |view, (root, source)| {
+                                    let mut row = h_flex().gap_2();
+                                    for (id, label, import) in [
+                                        ("keep", "Keep portable and quit", false),
+                                        ("import", "Import system copy and quit", true),
+                                    ] {
+                                        let root = root.clone();
+                                        let source = source.clone();
+                                        row = row.child(
+                                            Button::new(id).small().label(label).on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if this.error.as_ref() == "Preparing library…"
+                                                    {
+                                                        return;
+                                                    }
+                                                    this.error = "Preparing library…".into();
+                                                    cx.notify();
+                                                    let root = root.clone();
+                                                    let source = source.clone();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let result = cx
+                                                        .background_spawn(async move {
+                                                            crate::legacy_migration::choose_library(
+                                                                &root,
+                                                                import.then_some(source.as_path()),
+                                                            )
+                                                        })
+                                                        .await;
+                                                        let _ =
+                                                            this.update(
+                                                                cx,
+                                                                |this, cx| match result {
+                                                                    Ok(()) => cx.quit(),
+                                                                    Err(err) => {
+                                                                        this.error =
+                                                                            err.to_string().into();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            );
+                                                    })
+                                                    .detach();
+                                                }),
+                                            ),
+                                        );
+                                    }
+                                    view.child(row)
+                                },
+                            )
+                            .child(
+                                h_flex().justify_end().child(
+                                    Button::new("library-gate-quit")
+                                        .primary()
+                                        .small()
+                                        .label(s.quit_pulse.clone())
+                                        .on_click(|_, _, cx| cx.quit()),
                                 ),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(Colors::muted(cx))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(Colors::foreground(cx))
-                                        .child(self.error.clone()),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .w_full()
-                                .child(path_row(
-                                    s.library_open_failed_database.clone(),
-                                    self.data_dir.clone(),
-                                    "library-gate-data",
-                                    cx,
-                                ))
-                                .child(path_row(
-                                    s.library_open_failed_backups.clone(),
-                                    self.backups_dir.clone(),
-                                    "library-gate-backups",
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(Colors::muted_foreground(cx))
-                                .child(s.library_open_failed_hint.clone()),
-                        )
-                        .child(
-                            h_flex().justify_end().child(
-                                Button::new("library-gate-quit")
-                                    .primary()
-                                    .small()
-                                    .label(s.quit_pulse.clone())
-                                    .on_click(|_, _, cx| cx.quit()),
                             ),
-                        ),
-                ),
+                    ),
             )
     }
 }

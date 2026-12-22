@@ -55,6 +55,16 @@ impl Render for Volume {
 
                 div()
                     .id("volume_icon")
+                    .focusable()
+                    .tab_stop(true)
+                    .role(gpui::Role::Button)
+                    .aria_label(tooltip_text.clone())
+                    .aria_toggled(if self.is_muted {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                     .on_click(cx.listener(Self::on_icon_click))
@@ -100,6 +110,9 @@ impl Volume {
         cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| match event {
             SliderEvent::Change(value) => {
                 let volume = *value;
+                if volume > 0. {
+                    this.volume_before_mute = volume;
+                }
                 this.volume = volume;
                 this.is_muted = volume <= 0.0;
                 crate::services::set_volume(cx, volume);
@@ -128,7 +141,15 @@ impl Volume {
             slider,
             volume: initial,
             is_muted: initial <= 0.0,
-            volume_before_mute: if initial > 0.0 { initial } else { 1.0 },
+            volume_before_mute: if initial > 0.0 {
+                initial
+            } else {
+                cx.global::<SettingsStore>()
+                    .settings
+                    .last_audible
+                    .filter(|v| *v > 0. && *v <= audio_output::MAX_VOLUME)
+                    .unwrap_or(0.25)
+            },
             slider_pinned_to_unity: false,
         }
     }

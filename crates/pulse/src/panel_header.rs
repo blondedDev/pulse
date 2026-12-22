@@ -74,6 +74,11 @@ pub fn panel_header_button(
     let hover_bg = Colors::muted(cx);
     div()
         .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label(tooltip.clone())
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
         .flex_shrink_0()
         .size(rems(BUTTON_SIZE / 16.))
         .flex()

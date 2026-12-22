@@ -20,8 +20,10 @@ mv Pulse-x86_64.AppImage ~/Applications/Pulse/Pulse.AppImage
 ```
 
 The in-app updater replaces that file in place, so it needs to live somewhere
-your user owns. Upgrading from 5.8 copies the old library in on first run and
-leaves `~/.local/share/pulse-music` untouched.
+your user owns. Upgrading from an older native install copies the old library
+into `data/` on first run and leaves `~/.local/share/pulse-music` untouched.
+If both a portable and system library exist, Pulse asks which one to use and
+preserves both.
 
 Or the tarball:
 

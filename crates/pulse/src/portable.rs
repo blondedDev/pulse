@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 
 /// What to put in the export besides the program itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ExportOptions {
-    pub settings: bool,
+    pub settings: Option<crate::settings_store::UserSettings>,
     pub library: bool,
 }
 
@@ -21,26 +21,36 @@ const FOLDER: &str = "Pulse";
 /// Returns the folder it created. Nothing in the source is modified — every
 /// step here is a read or a copy.
 pub fn export(destination: &Path, options: ExportOptions) -> anyhow::Result<PathBuf> {
-    let root = destination.join(FOLDER);
+    let target = destination.join(FOLDER);
+    anyhow::ensure!(
+        !target.try_exists()?,
+        "Pulse already exists here. Choose a different folder."
+    );
+    let staging = tempfile::Builder::new()
+        .prefix(".pulse-export-")
+        .tempdir_in(destination)?;
+    let root = staging.path();
     let data = root.join("data");
     std::fs::create_dir_all(&data)?;
 
-    let exe = std::env::current_exe()?;
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?,
+    };
     let program = root.join("pulse");
     std::fs::copy(&exe, &program)?;
     make_executable(&program)?;
 
-    if options.settings
-        && let Some(path) = crate::paths::config_dir().map(|dir| dir.join("settings.json"))
-        && path.is_file()
-    {
-        std::fs::copy(&path, data.join("settings.json"))?;
+    if let Some(settings) = options.settings {
+        std::fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec_pretty(&settings)?,
+        )?;
     }
-
-    if options.library
-        && let Some(path) = crate::paths::data_dir().map(|dir| dir.join("library.db"))
-        && path.is_file()
-    {
+    if options.library {
+        let path = crate::paths::library_dir()
+            .ok_or_else(|| anyhow::anyhow!("Missing library location"))?
+            .join("library.db");
         // `VACUUM INTO` is the safe way to copy a live SQLite database: it writes
         // a consistent snapshot instead of whatever bytes happen to be on disk
         // mid-transaction.
@@ -57,19 +67,36 @@ pub fn export(destination: &Path, options: ExportOptions) -> anyhow::Result<Path
     )?;
     make_executable(&launcher)?;
 
-    Ok(root)
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, root, CWD, &target, RenameFlags::NOREPLACE)?;
+    Ok(target)
 }
 
 /// A consistent snapshot of a possibly-live database.
-fn copy_database(source: &Path, target: &Path) -> anyhow::Result<()> {
+pub(crate) fn copy_database(source: &Path, target: &Path) -> anyhow::Result<()> {
     let conn = rusqlite::Connection::open_with_flags(
         source,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     // `VACUUM INTO` refuses to overwrite an existing file, which is what we want
     // here: the destination is a folder we just created.
-    let escaped = target.to_string_lossy().replace('\'', "''");
-    conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+    let snapshot = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        [snapshot
+            .path()
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Non-UTF8 snapshot path"))?],
+    )?;
+    let verify = rusqlite::Connection::open_with_flags(
+        snapshot.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let result: String = verify.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    anyhow::ensure!(result == "ok", "Invalid SQLite snapshot: {result}");
+    drop(verify);
+    snapshot.as_file().sync_all()?;
+    snapshot.persist_noclobber(target)?;
     Ok(())
 }
 
@@ -99,12 +126,22 @@ mod tests {
         let root = export(
             &dir,
             ExportOptions {
-                settings: false,
+                settings: None,
                 library: false,
             },
         )
         .unwrap();
 
+        assert!(
+            export(
+                &dir,
+                ExportOptions {
+                    settings: None,
+                    library: false
+                }
+            )
+            .is_err()
+        );
         assert!(root.join("pulse").is_file(), "the program must be there");
         assert!(root.join("Pulse.sh").is_file(), "so must the launcher");
 

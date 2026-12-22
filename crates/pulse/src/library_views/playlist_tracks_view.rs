@@ -82,7 +82,7 @@ pub struct PlaylistTracksView {
     is_playing: bool,
     /// Rows picked with ctrl/shift; empty in the normal case.
     selection: crate::track_list::Selection,
-    scroll_handle: VirtualListScrollHandle,
+    pub(super) scroll_handle: VirtualListScrollHandle,
     _library_subscription: Subscription,
     _engine_subscription: Subscription,
     _status_subscription: Subscription,
@@ -290,9 +290,7 @@ impl PlaylistTracksView {
     /// only changed the selection, so the caller must not start playback.
     fn note_selection_click(&mut self, index: usize, window: &mut Window) -> bool {
         let ids: Vec<i64> = self.tracks_all.iter().map(|track| track.id).collect();
-        let action = self
-            .selection
-            .click(&ids, index, &window.modifiers());
+        let action = self.selection.click(&ids, index, &window.modifiers());
         action == crate::track_list::ClickAction::Selection
     }
 
@@ -472,10 +470,9 @@ fn playlist_track_row(
         .border_b(px(1.))
         .border_color(p.border)
         .when(is_current, |s| crate::track_list::current_row(s, cx))
-        .when(
-            !is_current && view.selection.contains(track_id),
-            |s| s.bg(crate::track_list::selected_row_bg(cx)),
-        )
+        .when(!is_current && view.selection.contains(track_id), |s| {
+            s.bg(crate::track_list::selected_row_bg(cx))
+        })
         .when(!available, |s| s.opacity(0.45))
         .hover(|s| s.bg(p.list_hover))
         .child(leading)
@@ -506,7 +503,12 @@ fn playlist_track_row(
             el.child(remove_from_playlist_button(track_id, pid, &p.buttons))
         })
         .child(track_duration(cx, row.base.duration.clone()))
-        .child(play_next_button(track_for_queue.clone(), 26., 16., &p.buttons))
+        .child(play_next_button(
+            track_for_queue.clone(),
+            26.,
+            16.,
+            &p.buttons,
+        ))
         .child(add_to_queue_button(track_for_queue, 26., 16., &p.buttons))
         .id(ElementId::Integer(track_id as u64))
         .on_hover(move |hovered: &bool, _, cx| {

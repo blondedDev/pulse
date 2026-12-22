@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use gpui::AppContext as _;
 use gpui::{
     Anchor, AnyElement, App, Axis, ElementId, Entity, IntoElement, ParentElement, SharedString,
     Styled, Window, actions, div, img, px,
@@ -24,8 +25,7 @@ use crate::localization::tr;
 use crate::services::Services;
 use crate::settings_store::{
     AlbumsArtistDisplay, AlbumsLayout, BlurBackground, FolderLayout, FontScale, NowPlayingDetails,
-    SettingsStore,
-    StartupTab, WindowPreset, apply_font_scale, notify_save_error,
+    SettingsStore, StartupTab, WindowPreset, apply_font_scale, notify_save_error,
 };
 use crate::theme_colors::Colors;
 use music_library::ArtistGrouping;
@@ -79,27 +79,24 @@ pub fn build_settings_pages(
                 sliders.blur_intensity,
                 sliders.blur_interface_opacity,
             ))
-            .group(window_group(window_size_inputs, window_preset))
-            .group(library_pages_group(albums_layout))
-            .group(folders_group(folder_layout))
+            .group(animations_group(
+                cx.global::<SettingsStore>().bass_reaction().enabled,
+                sliders.bass_strength,
+                sliders.bass_smoothing,
+            ))
             .group(cover_view_group())
-            .group(queue_group())
             .group(lyrics_group(sliders.lyrics))
             .group(now_playing_group()),
     ];
     let general = SettingPage::new(tr().settings_general.clone())
-        .group(playback_group())
-        .group(crate::sleep_timer::settings::settings_group(
-            cx,
-            sleep_timer_controls,
-        ))
+        .group(window_group(window_size_inputs, window_preset))
         .group(version_group(cx.global::<Services>().updater.clone()));
     let general_ix = pages.len();
     pages.push(general);
 
     // Everything that reaches the network lives on this one page, and every
     // switch on it starts off. The rest of the app is fully usable without it.
-    let mut online = SettingPage::new(tr().settings_online.clone())
+    let mut online = SettingPage::new("Connections")
         .group(online_lyrics_group())
         .group(acquire_group());
     // Shown either way. Without an application id the switches would do
@@ -122,22 +119,27 @@ pub fn build_settings_pages(
     pages.push(
         SettingPage::new(tr().settings_library.clone())
             .group(local_folders_group(library_page.sources.clone()))
-            .group(backups_group())
-            .group(portable_group()),
+            .group(library_pages_group(albums_layout))
+            .group(folders_group(folder_layout)),
     );
 
-    let animations = pages.len();
+    let animations = 0;
+    let playback = pages.len();
     pages.push(
-        SettingPage::new(tr().settings_animations.clone()).group(animations_group(
-            cx.global::<SettingsStore>().bass_reaction().enabled,
-            sliders.bass_strength,
-            sliders.bass_smoothing,
-        )),
+        SettingPage::new("Playback")
+            .group(playback_group())
+            .group(queue_group())
+            .group(crate::sleep_timer::settings::settings_group(
+                cx,
+                sleep_timer_controls,
+            )),
     );
 
     let advanced = pages.len();
     pages.push(
         SettingPage::new(tr().settings_advanced.clone())
+            .group(backups_group())
+            .group(portable_group())
             .group(duplicates_group())
             .group(advanced_files_group())
             .group(advanced_maintenance_group())
@@ -147,6 +149,7 @@ pub fn build_settings_pages(
     SettingsPages {
         pages,
         general: general_ix,
+        playback,
         library,
         online: online_ix,
         advanced,
@@ -158,6 +161,7 @@ pub fn build_settings_pages(
 pub struct SettingsPages {
     pub pages: Vec<SettingPage>,
     pub general: usize,
+    pub playback: usize,
     pub library: usize,
     pub online: usize,
     pub animations: usize,
@@ -718,9 +722,7 @@ fn remote_group(remote_port_input: Entity<InputState>) -> SettingGroup {
                     Switch::new("remote-qr-toggle")
                         .checked(show)
                         .on_click(|new_val, _, cx| {
-                            if let Err(e) = cx
-                                .global_mut::<SettingsStore>()
-                                .set_remote_qr(*new_val)
+                            if let Err(e) = cx.global_mut::<SettingsStore>().set_remote_qr(*new_val)
                             {
                                 notify_save_error(cx, e);
                             }
@@ -897,7 +899,9 @@ fn version_group(updater: Entity<crate::updater::Updater>) -> SettingGroup {
                         ))),
                         None,
                     ),
-                    UpdateState::Downloading { .. } => (Some(tr().update_downloading.clone()), None),
+                    UpdateState::Downloading { .. } => {
+                        (Some(tr().update_downloading.clone()), None)
+                    }
                     UpdateState::Restarting { .. } => (Some(tr().update_restarting.clone()), None),
                     UpdateState::Failed(error) => {
                         (Some(tr().update_failed.clone()), Some(error.clone()))
@@ -934,18 +938,14 @@ fn version_group(updater: Entity<crate::updater::Updater>) -> SettingGroup {
                     // installs itself on discovery gives nobody a chance to
                     // read this.
                     .when_some(notes, |this, notes| {
-                        this.child(
-                            v_flex()
-                                .items_end()
-                                .gap_1()
-                                .max_w(px(320.))
-                                .children(notes.lines().iter().map(|line| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(Colors::muted_foreground(cx))
-                                        .child(line.clone())
-                                })),
-                        )
+                        this.child(v_flex().items_end().gap_1().max_w(px(320.)).children(
+                            notes.lines().iter().map(|line| {
+                                div()
+                                    .text_xs()
+                                    .text_color(Colors::muted_foreground(cx))
+                                    .child(line.clone())
+                            }),
+                        ))
                     })
                     .child(
                         Button::new("check-updates")
@@ -986,33 +986,32 @@ fn animations_group(
     bass_strength_slider: Entity<SliderState>,
     bass_smoothing_slider: Entity<SliderState>,
 ) -> SettingGroup {
-    let mut group = SettingGroup::new()
-        .title(tr().motion_group.clone())
-        .item(
-            SettingItem::new(
-                tr().animations_play.clone(),
-                SettingField::render(|_window, cx: &mut App| {
-                    h_flex().items_center().justify_end().child(
-                        Switch::new("animations-master")
-                            .checked(cx.global::<SettingsStore>().animations().enabled)
-                            .on_click(|new_val, _, cx| {
-                                let mut prefs = cx.global::<SettingsStore>().animations();
-                                prefs.enabled = *new_val;
-                                if let Err(e) =
-                                    cx.global_mut::<SettingsStore>().set_animations(prefs)
-                                {
-                                    notify_save_error(cx, e);
-                                }
-                            }),
-                    )
-                }),
-            )
-            .description(tr().animations_play_desc.clone()),
-        );
+    let mut group = SettingGroup::new().title(tr().motion_group.clone()).item(
+        SettingItem::new(
+            tr().animations_play.clone(),
+            SettingField::render(|_window, cx: &mut App| {
+                h_flex().items_center().justify_end().child(
+                    Switch::new("animations-master")
+                        .checked(cx.global::<SettingsStore>().animations().enabled)
+                        .on_click(|new_val, _, cx| {
+                            let mut prefs = cx.global::<SettingsStore>().animations();
+                            prefs.enabled = *new_val;
+                            if let Err(e) = cx.global_mut::<SettingsStore>().set_animations(prefs) {
+                                notify_save_error(cx, e);
+                            }
+                        }),
+                )
+            }),
+        )
+        .description(tr().animations_play_desc.clone()),
+    );
 
     // Driven by the same list the call sites use, so a new animation cannot be
     // added to the code and be missing from this page.
-    for (ix, kind) in crate::animations::AnimationKind::ALL.into_iter().enumerate() {
+    for (ix, kind) in crate::animations::AnimationKind::ALL
+        .into_iter()
+        .enumerate()
+    {
         group = group.item(
             SettingItem::new(
                 kind.label(),
@@ -1078,11 +1077,7 @@ fn animations_group(
                                 .text_color(Colors::muted_foreground(cx))
                                 .child(format!("{} px", value.round() as i32)),
                         )
-                        .child(
-                            div()
-                                .w(px(160.))
-                                .child(Slider::new(&bass_strength_slider)),
-                        )
+                        .child(div().w(px(160.)).child(Slider::new(&bass_strength_slider)))
                 }),
             )
             .description(tr().bass_strength_desc.clone()),
@@ -1102,11 +1097,7 @@ fn animations_group(
                                 .text_color(Colors::muted_foreground(cx))
                                 .child(format!("{}%", (value * 100.0).round() as i32)),
                         )
-                        .child(
-                            div()
-                                .w(px(160.))
-                                .child(Slider::new(&bass_smoothing_slider)),
-                        )
+                        .child(div().w(px(160.)).child(Slider::new(&bass_smoothing_slider)))
                 }),
             )
             .description(tr().bass_smoothing_desc.clone()),
@@ -1131,15 +1122,18 @@ fn tab_visibility_item(
         label,
         SettingField::render(move |_window, cx: &mut App| {
             let enabled = read(cx.global::<SettingsStore>());
-            h_flex().items_center().justify_end().child(
-                Switch::new(id)
-                    .checked(enabled)
-                    .on_click(move |new_val, _, cx| {
-                        if let Err(e) = write(cx.global_mut::<SettingsStore>(), *new_val) {
-                            notify_save_error(cx, e);
-                        }
-                    }),
-            )
+            h_flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    Switch::new(id)
+                        .checked(enabled)
+                        .on_click(move |new_val, _, cx| {
+                            if let Err(e) = write(cx.global_mut::<SettingsStore>(), *new_val) {
+                                notify_save_error(cx, e);
+                            }
+                        }),
+                )
         }),
     )
     .description(description)
@@ -1182,24 +1176,23 @@ fn playback_group() -> SettingGroup {
     use crate::settings_store::ReplayGainMode;
     SettingGroup::new()
         .title(tr().playback_group.clone())
-        .item(SettingItem::new(
-            tr().replaygain.clone(),
-            SettingField::render(|_window, cx: &mut App| {
-                let current = cx.global::<SettingsStore>().replaygain();
-                let label = match current {
-                    ReplayGainMode::Off => tr().replaygain_off.clone(),
-                    ReplayGainMode::Track => tr().replaygain_track.clone(),
-                    ReplayGainMode::Album => tr().replaygain_album.clone(),
-                };
-                Button::new("replaygain-dropdown")
-                    .small()
-                    .label(label)
-                    .dropdown_caret(true)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, cx| {
-                        let current = cx.global::<SettingsStore>().replaygain();
-                        ReplayGainMode::ALL
-                            .into_iter()
-                            .fold(menu, |menu, mode| {
+        .item(
+            SettingItem::new(
+                tr().replaygain.clone(),
+                SettingField::render(|_window, cx: &mut App| {
+                    let current = cx.global::<SettingsStore>().replaygain();
+                    let label = match current {
+                        ReplayGainMode::Off => tr().replaygain_off.clone(),
+                        ReplayGainMode::Track => tr().replaygain_track.clone(),
+                        ReplayGainMode::Album => tr().replaygain_album.clone(),
+                    };
+                    Button::new("replaygain-dropdown")
+                        .small()
+                        .label(label)
+                        .dropdown_caret(true)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, cx| {
+                            let current = cx.global::<SettingsStore>().replaygain();
+                            ReplayGainMode::ALL.into_iter().fold(menu, |menu, mode| {
                                 let label = match mode {
                                     ReplayGainMode::Off => tr().replaygain_off.clone(),
                                     ReplayGainMode::Track => tr().replaygain_track.clone(),
@@ -1208,8 +1201,9 @@ fn playback_group() -> SettingGroup {
                                 menu.item(
                                     PopupMenuItem::new(label).checked(mode == current).on_click(
                                         move |_, _, cx| {
-                                            if let Err(e) =
-                                                cx.global_mut::<SettingsStore>().set_replaygain(mode)
+                                            if let Err(e) = cx
+                                                .global_mut::<SettingsStore>()
+                                                .set_replaygain(mode)
                                             {
                                                 notify_save_error(cx, e);
                                             }
@@ -1220,20 +1214,20 @@ fn playback_group() -> SettingGroup {
                                     ),
                                 )
                             })
-                    })
-                    .into_any_element()
-            }),
+                        })
+                        .into_any_element()
+                }),
+            )
+            .description(tr().replaygain_desc.clone()),
         )
-        .description(tr().replaygain_desc.clone()))
         .item(
             SettingItem::new(
                 tr().replaygain_clip.clone(),
                 SettingField::render(|_window, cx: &mut App| {
                     let on = cx.global::<SettingsStore>().replaygain_prevent_clipping();
                     h_flex().items_center().justify_end().child(
-                        Switch::new("replaygain-clip-toggle")
-                            .checked(on)
-                            .on_click(|new_val, _, cx| {
+                        Switch::new("replaygain-clip-toggle").checked(on).on_click(
+                            |new_val, _, cx| {
                                 if let Err(e) = cx
                                     .global_mut::<SettingsStore>()
                                     .set_replaygain_prevent_clipping(*new_val)
@@ -1241,7 +1235,8 @@ fn playback_group() -> SettingGroup {
                                     notify_save_error(cx, e);
                                 }
                                 crate::services::refresh_track_gain(cx);
-                            }),
+                            },
+                        ),
                     )
                 }),
             )
@@ -1322,7 +1317,10 @@ fn discord_group() -> SettingGroup {
             vec![
                 (discord::Timers::Off, tr().discord_timer_off.clone()),
                 (discord::Timers::Elapsed, tr().discord_timer_elapsed.clone()),
-                (discord::Timers::Progress, tr().discord_timer_progress.clone()),
+                (
+                    discord::Timers::Progress,
+                    tr().discord_timer_progress.clone(),
+                ),
             ],
             |s| &mut s.timers,
         ))
@@ -1331,7 +1329,10 @@ fn discord_group() -> SettingGroup {
             tr().discord_verb.clone(),
             tr().discord_verb_desc.clone(),
             vec![
-                (discord::Verb::Listening, tr().discord_verb_listening.clone()),
+                (
+                    discord::Verb::Listening,
+                    tr().discord_verb_listening.clone(),
+                ),
                 (discord::Verb::Playing, tr().discord_verb_playing.clone()),
             ],
             |s| &mut s.verb,
@@ -1385,8 +1386,10 @@ fn discord_choice<T: Copy + PartialEq + 'static>(
                 );
             }
             let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
-            h_flex().items_center().justify_end().child(
-                buttons.on_click(move |clicks: &Vec<usize>, _, cx| {
+            h_flex()
+                .items_center()
+                .justify_end()
+                .child(buttons.on_click(move |clicks: &Vec<usize>, _, cx| {
                     let Some(&index) = clicks.first() else {
                         return;
                     };
@@ -1400,8 +1403,7 @@ fn discord_choice<T: Copy + PartialEq + 'static>(
                     }
                     // Take effect on the track that is playing, not the next one.
                     crate::discord_bridge::refresh(cx);
-                }),
-            )
+                }))
         }),
     )
     .description(description)
@@ -1423,20 +1425,24 @@ fn discord_switch(
         SettingField::render(move |_window, cx: &mut App| {
             let settings = cx.global::<SettingsStore>().discord_presence().clone();
             let checked = *field(&mut settings.clone());
-            h_flex().items_center().justify_end().child(
-                Switch::new(id).checked(checked).on_click(move |new_val, _, cx| {
-                    let mut next = cx.global::<SettingsStore>().discord_presence().clone();
-                    *field(&mut next) = *new_val;
-                    if let Err(e) = cx
-                        .global_mut::<SettingsStore>()
-                        .set_discord_presence(next)
-                    {
-                        notify_save_error(cx, e);
-                    }
-                    // Take effect on the track that is playing, not the next one.
-                    crate::discord_bridge::refresh(cx);
-                }),
-            )
+            h_flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    Switch::new(id)
+                        .checked(checked)
+                        .on_click(move |new_val, _, cx| {
+                            let mut next = cx.global::<SettingsStore>().discord_presence().clone();
+                            *field(&mut next) = *new_val;
+                            if let Err(e) =
+                                cx.global_mut::<SettingsStore>().set_discord_presence(next)
+                            {
+                                notify_save_error(cx, e);
+                            }
+                            // Take effect on the track that is playing, not the next one.
+                            crate::discord_bridge::refresh(cx);
+                        }),
+                )
         }),
     )
     .description(description)
@@ -1690,45 +1696,43 @@ fn library_pages_group(layout: AlbumsLayout) -> SettingGroup {
 /// no year to show, and a library organised by something other than albums
 /// wants the art off rather than wrong.
 fn folders_group(layout: FolderLayout) -> SettingGroup {
-    let mut group = SettingGroup::new()
-        .title(tr().tab_folders.clone())
-        .item(
-            SettingItem::new(
-                tr().folder_layout.clone(),
-                SettingField::render(|_window, cx: &mut App| {
-                    let current = cx.global::<SettingsStore>().folder_layout();
-                    h_flex().items_center().justify_end().child(
-                        ButtonGroup::new("folders-layout-group")
-                            .small()
-                            .child(
-                                Button::new("folders-layout-list")
-                                    .label(tr().folder_layout_list.clone())
-                                    .selected(current == FolderLayout::List),
-                            )
-                            .child(
-                                Button::new("folders-layout-grid")
-                                    .label(tr().folder_layout_grid.clone())
-                                    .selected(current == FolderLayout::Grid),
-                            )
-                            .on_click(|clicks: &Vec<usize>, _, cx| {
-                                let Some(&ix) = clicks.first() else {
-                                    return;
-                                };
-                                let layout = match ix {
-                                    1 => FolderLayout::Grid,
-                                    _ => FolderLayout::List,
-                                };
-                                if let Err(e) =
-                                    cx.global_mut::<SettingsStore>().set_folder_layout(layout)
-                                {
-                                    notify_save_error(cx, e);
-                                }
-                            }),
-                    )
-                }),
-            )
-            .description(tr().folder_layout_desc.clone()),
-        );
+    let mut group = SettingGroup::new().title(tr().tab_folders.clone()).item(
+        SettingItem::new(
+            tr().folder_layout.clone(),
+            SettingField::render(|_window, cx: &mut App| {
+                let current = cx.global::<SettingsStore>().folder_layout();
+                h_flex().items_center().justify_end().child(
+                    ButtonGroup::new("folders-layout-group")
+                        .small()
+                        .child(
+                            Button::new("folders-layout-list")
+                                .label(tr().folder_layout_list.clone())
+                                .selected(current == FolderLayout::List),
+                        )
+                        .child(
+                            Button::new("folders-layout-grid")
+                                .label(tr().folder_layout_grid.clone())
+                                .selected(current == FolderLayout::Grid),
+                        )
+                        .on_click(|clicks: &Vec<usize>, _, cx| {
+                            let Some(&ix) = clicks.first() else {
+                                return;
+                            };
+                            let layout = match ix {
+                                1 => FolderLayout::Grid,
+                                _ => FolderLayout::List,
+                            };
+                            if let Err(e) =
+                                cx.global_mut::<SettingsStore>().set_folder_layout(layout)
+                            {
+                                notify_save_error(cx, e);
+                            }
+                        }),
+                )
+            }),
+        )
+        .description(tr().folder_layout_desc.clone()),
+    );
 
     if layout == FolderLayout::Grid {
         for (id, title, description, get, set) in [
@@ -1737,21 +1741,24 @@ fn folders_group(layout: FolderLayout) -> SettingGroup {
                 tr().folder_tile_cover.clone(),
                 tr().folder_tile_cover_desc.clone(),
                 SettingsStore::folders_show_cover as fn(&SettingsStore) -> bool,
-                SettingsStore::set_folders_show_cover as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
+                SettingsStore::set_folders_show_cover
+                    as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
             ),
             (
                 "folders-artist-toggle",
                 tr().folder_tile_artist.clone(),
                 tr().folder_tile_artist_desc.clone(),
                 SettingsStore::folders_show_artist as fn(&SettingsStore) -> bool,
-                SettingsStore::set_folders_show_artist as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
+                SettingsStore::set_folders_show_artist
+                    as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
             ),
             (
                 "folders-year-toggle",
                 tr().folder_tile_year.clone(),
                 tr().folder_tile_year_desc.clone(),
                 SettingsStore::folders_show_year as fn(&SettingsStore) -> bool,
-                SettingsStore::set_folders_show_year as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
+                SettingsStore::set_folders_show_year
+                    as fn(&mut SettingsStore, bool) -> anyhow::Result<()>,
             ),
         ] {
             group = group.item(
@@ -1760,13 +1767,14 @@ fn folders_group(layout: FolderLayout) -> SettingGroup {
                     SettingField::render(move |_window, cx: &mut App| {
                         let checked = get(cx.global::<SettingsStore>());
                         h_flex().items_center().justify_end().child(
-                            Switch::new(id).checked(checked).on_click(move |new_val, _, cx| {
-                                if let Err(e) =
-                                    set(cx.global_mut::<SettingsStore>(), *new_val)
-                                {
-                                    notify_save_error(cx, e);
-                                }
-                            }),
+                            Switch::new(id)
+                                .checked(checked)
+                                .on_click(move |new_val, _, cx| {
+                                    if let Err(e) = set(cx.global_mut::<SettingsStore>(), *new_val)
+                                    {
+                                        notify_save_error(cx, e);
+                                    }
+                                }),
                         )
                     }),
                 )
@@ -2066,7 +2074,14 @@ fn portable_group() -> SettingGroup {
 
 fn start_export(cx: &mut App) {
     let options = crate::portable::ExportOptions {
-        settings: cx.global::<SettingsStore>().export_include_settings(),
+        settings: cx
+            .global::<SettingsStore>()
+            .export_include_settings()
+            .then(|| {
+                let mut current = cx.global::<SettingsStore>().settings.clone();
+                current.playback = cx.global::<Services>().snapshot_playback().into();
+                current
+            }),
         library: cx.global::<SettingsStore>().export_include_library(),
     };
     cx.spawn(async move |cx| {
@@ -2078,10 +2093,14 @@ fn start_export(cx: &mut App) {
             return;
         };
         let destination = handle.path().to_path_buf();
-        let result = crate::portable::export(&destination, options);
+        let result = cx
+            .background_spawn(async move { crate::portable::export(&destination, options) })
+            .await;
         cx.update(|cx| {
             let note = match result {
-                Ok(root) => Notification::success(tr().portable_exported(&root.display().to_string())),
+                Ok(root) => {
+                    Notification::success(tr().portable_exported(&root.display().to_string()))
+                }
                 Err(err) => Notification::warning(tr().portable_failed(&err.to_string())),
             };
             let note = note.title(tr().portable_copy.clone());
@@ -2201,9 +2220,7 @@ fn schedule_restore(path: PathBuf, window: &mut Window, cx: &mut App) {
 fn run_library_check(window: &mut Window, cx: &mut App) {
     let report = cx.global::<Services>().library.repo().integrity_report();
     let notification = match report {
-        Ok(report) if report.is_clean() => {
-            Notification::success(tr().library_check_clean.clone())
-        }
+        Ok(report) if report.is_clean() => Notification::success(tr().library_check_clean.clone()),
         Ok(report) => Notification::warning(format!(
             "Integrity: {}\nForeign key violations: {}\nBroken playlist entries: {}\nOrphaned catalog rows: {}",
             report.integrity,
@@ -2258,7 +2275,12 @@ fn duplicates_priority_list(cx: &App) -> AnyElement {
     if priority.is_empty() {
         return v_flex()
             .gap_2()
-            .child(div().text_sm().text_color(muted).child(tr().duplicates_empty.clone()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr().duplicates_empty.clone()),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -2325,8 +2347,9 @@ fn duplicates_priority_list(cx: &App) -> AnyElement {
                             let mut list =
                                 cx.global::<SettingsStore>().duplicate_priority().to_vec();
                             list.remove(index);
-                            if let Err(err) =
-                                cx.global_mut::<SettingsStore>().set_duplicate_priority(list)
+                            if let Err(err) = cx
+                                .global_mut::<SettingsStore>()
+                                .set_duplicate_priority(list)
                             {
                                 notify_save_error(cx, err);
                             }
@@ -2360,8 +2383,9 @@ fn duplicates_add_button(id: &'static str) -> Button {
                         let mut list = cx.global::<SettingsStore>().duplicate_priority().to_vec();
                         if !list.contains(&path) {
                             list.push(path);
-                            if let Err(err) =
-                                cx.global_mut::<SettingsStore>().set_duplicate_priority(list)
+                            if let Err(err) = cx
+                                .global_mut::<SettingsStore>()
+                                .set_duplicate_priority(list)
                             {
                                 notify_save_error(cx, err);
                             }
@@ -2439,13 +2463,18 @@ fn find_duplicates(window: &mut Window, cx: &mut App) {
 
     if report.is_empty() {
         window.push_notification(
-            Notification::success(tr().duplicates_none.clone()).title(tr().duplicates_found.clone()),
+            Notification::success(tr().duplicates_none.clone())
+                .title(tr().duplicates_found.clone()),
             cx,
         );
         return;
     }
 
-    let paths: Vec<String> = report.removable.iter().map(|file| file.path.clone()).collect();
+    let paths: Vec<String> = report
+        .removable
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
     let summary = SharedString::from(format!(
         "{} · {} files · {}",
         tr().selection_count(report.duplicates.len()),
@@ -2541,7 +2570,7 @@ fn advanced_files_group() -> SettingGroup {
         .item(SettingItem::new(
             tr().advanced_data_dir.clone(),
             SettingField::render(|_window, cx: &mut App| {
-                reveal_row(crate::paths::data_dir(), "reveal-data-dir", cx)
+                reveal_row(crate::paths::library_dir(), "reveal-data-dir", cx)
             }),
         ))
         .item(SettingItem::new(
@@ -2559,9 +2588,48 @@ fn advanced_files_group() -> SettingGroup {
         ))
 }
 
+fn diagnostic_report(_: &mut Window, cx: &mut App) {
+    let repo = cx.global::<Services>().library.repo();
+    let scanning = cx.global::<Services>().library.is_scanning();
+    cx.spawn(async move|cx|{
+        let result=cx.background_spawn(async move{
+            let report=repo.integrity_report()?;
+            let backups=repo.backups();
+            let db=crate::paths::library_dir().ok_or_else(||anyhow::anyhow!("Missing database location"))?.join("library.db");
+            let database=db.metadata()?.len();
+            let cache=crate::paths::cache_dir();
+            let mut bytes=0;
+            for name in ["artwork","remote-qr"]{
+                if let Ok(entries)=std::fs::read_dir(cache.join(name)){
+                    bytes+=entries.flatten().filter_map(|e|e.metadata().ok()).filter(|m|m.is_file()).map(|m|m.len()).sum::<u64>();
+                }
+            }
+            let latest=backups.first().map_or("none",|b|b.name.as_str());
+            let tracks=repo.track_count()?;
+            Ok::<_,anyhow::Error>(format!("Pulse {} · {} tracks\nDatabase: {:.1} MiB · artwork and QR cache: {:.1} MiB\nLatest backup: {latest}\nScan active: {scanning}\nIntegrity: {} · foreign key violations: {}\nMissing playlist entries: {} · unlinked catalog rows: {}",env!("CARGO_PKG_VERSION"),tracks,database as f64/1048576.,bytes as f64/1048576.,report.integrity,report.foreign_key_violations,report.dangling_playlist_entries,report.orphaned_catalog_rows))
+        }).await;
+        cx.update(|cx|{
+            if let Some(handle)=cx.active_window(){
+                let report=result.unwrap_or_else(|err|format!("Integrity check failed: {err}"));
+                let _=handle.update(cx,|_,window,cx|window.open_dialog(cx,move|dialog,_,_|{
+                    let text=report.clone();
+                    dialog.title("Library diagnostics").child(v_flex().gap_2().children(report.lines().map(|line|div().text_sm().child(line.to_owned()))))
+                        .child(Button::new("copy-report").label("Copy report").on_click(move|_,_,cx|cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))))
+                }));
+            }
+        });
+    }).detach();
+}
+
 fn advanced_maintenance_group() -> SettingGroup {
     SettingGroup::new()
         .title(tr().advanced_maintenance.clone())
+        .item(action_row(
+            "Library diagnostics".into(),
+            "diagnostics",
+            "Check database integrity, backup status and storage use locally.".into(),
+            diagnostic_report,
+        ))
         .item(action_row(
             tr().advanced_clear_covers.clone(),
             "clear-cover-cache",
@@ -2591,26 +2659,24 @@ fn advanced_maintenance_group() -> SettingGroup {
 fn advanced_reset_group() -> SettingGroup {
     SettingGroup::new()
         .title(tr().advanced_danger.clone())
-        .item(SettingItem::new(
-            tr().advanced_reset_all.clone(),
-            SettingField::render(|_window, _cx: &mut App| {
-                h_flex().items_center().justify_end().child(
-                    Button::new("reset-all-settings")
-                        .small()
-                        .label(tr().advanced_reset_all.clone())
-                        .on_click(|_, window, cx| open_reset_settings_dialog(window, cx)),
-                )
-            }),
+        .item(
+            SettingItem::new(
+                tr().advanced_reset_all.clone(),
+                SettingField::render(|_window, _cx: &mut App| {
+                    h_flex().items_center().justify_end().child(
+                        Button::new("reset-all-settings")
+                            .small()
+                            .label(tr().advanced_reset_all.clone())
+                            .on_click(|_, window, cx| open_reset_settings_dialog(window, cx)),
+                    )
+                }),
+            )
+            .description(tr().advanced_reset_all_desc.clone()),
         )
-        .description(tr().advanced_reset_all_desc.clone()))
 }
 
 /// A read-only path with a button that opens it in the file manager.
-fn reveal_row(
-    path: Option<std::path::PathBuf>,
-    id: &'static str,
-    cx: &App,
-) -> AnyElement {
+fn reveal_row(path: Option<std::path::PathBuf>, id: &'static str, cx: &App) -> AnyElement {
     let muted = Colors::muted_foreground(cx);
     let label: SharedString = match &path {
         Some(path) => path.display().to_string().into(),
@@ -2687,10 +2753,7 @@ fn clear_cover_caches(window: &mut Window, cx: &mut App) {
 }
 
 fn rebuild_library(window: &mut Window, cx: &mut App) {
-    let folders = cx
-        .global::<SettingsStore>()
-        .music_folders()
-        .to_vec();
+    let folders = cx.global::<SettingsStore>().music_folders().to_vec();
     if folders.is_empty() {
         window.push_notification(
             Notification::warning(tr().no_music_sources.clone())
@@ -2782,10 +2845,10 @@ fn reset_all_settings(window: &mut Window, cx: &mut App) {
             // rather than leaving a default block that would be overwritten.
             crate::services::save_playback(cx);
             window.push_notification(
-            Notification::success(tr().advanced_reset_all_done.clone())
-                .title(tr().advanced_reset_all.clone()),
-            cx,
-        );
+                Notification::success(tr().advanced_reset_all_done.clone())
+                    .title(tr().advanced_reset_all.clone()),
+                cx,
+            );
         }
         Err(err) => notify_save_error(cx, err),
     }

@@ -55,59 +55,207 @@ fn migrate_one(base: &Path, old: &str, new: &str) {
     }
 }
 
-/// Copy a platform install's settings and library into a portable one.
-///
-/// Called on the first start of an AppImage, when the `data/` folder beside it
-/// holds neither file yet. Copies, never moves — see the module doc.
-pub fn migrate_into_portable(root: &Path) {
-    let sources: Vec<PathBuf> = [dirs::config_dir(), dirs::data_dir()]
+/// Require a choice when both profiles already have a library.
+pub fn conflict() -> Option<(PathBuf, PathBuf)> {
+    let root = crate::paths::portable_root()?;
+    let platform = dirs::data_dir()?.join("pulse-music/library.db");
+    let portable = root.join("library.db");
+    (platform.is_file()
+        && portable.is_file()
+        && !root.join("use-portable-library").exists()
+        && !root.join("use-imported-library").exists()
+        && platform.canonicalize().ok() != portable.canonicalize().ok())
+    .then_some((root, platform))
+}
+
+/// Import into a separate directory. A failed import leaves both originals intact.
+pub fn choose_library(root: &Path, platform: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(source) = platform {
+        let imported = root.join("imported");
+        // Keep database-local IDs (queue, navigation and lyric preferences)
+        // paired with the profile they were saved in.
+        let staging = tempfile::Builder::new()
+            .prefix(".pulse-import-")
+            .tempdir_in(root)?;
+        crate::portable::copy_database(source, &staging.path().join("library.db"))?;
+        if let Some(config) = dirs::config_dir() {
+            let settings = config.join("pulse-music/settings.json");
+            if settings.try_exists()? {
+                std::fs::copy(settings, staging.path().join("settings.json"))?;
+            }
+        }
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, staging.path(), CWD, &imported, RenameFlags::NOREPLACE)?;
+        std::fs::File::create_new(root.join("use-imported-library"))?;
+    } else {
+        std::fs::File::create_new(root.join("use-portable-library"))?;
+    }
+    Ok(())
+}
+
+pub fn prepare() -> anyhow::Result<()> {
+    if let Some(root) = crate::paths::env_root() {
+        return validate_selection(&root);
+    }
+    migrate_legacy_dirs();
+    let Some(root) = crate::paths::portable_root() else {
+        return Ok(());
+    };
+    validate_selection(&root)?;
+    if let Some((_, platform)) = conflict() {
+        anyhow::bail!(
+            "Two libraries found. Keep the portable library or import a separate copy of {}. Both originals are preserved. Restart after choosing.",
+            platform.display()
+        );
+    }
+    if root.join("use-imported-library").is_file() || root.join("use-portable-library").is_file() {
+        return Ok(());
+    }
+    let sources: Vec<_> = [dirs::config_dir(), dirs::data_dir()]
         .into_iter()
         .flatten()
         .map(|base| base.join("pulse-music"))
         .collect();
-    copy_into_portable(root, &sources);
+    copy_into_portable(&root, &sources)
 }
 
-/// The part worth testing: explicit sources, explicit destination.
-fn copy_into_portable(root: &Path, sources: &[PathBuf]) {
-    /// Both live in the platform layout under their own base directory, and
-    /// both are the state a fresh-looking first run would silently lose.
-    const FILES: &[&str] = &["settings.json", "library.db"];
-
-    if FILES.iter().any(|file| root.join(file).exists()) {
-        return;
+fn validate_selection(root: &Path) -> anyhow::Result<()> {
+    let imported = root.join("use-imported-library");
+    let local = root.join("use-portable-library");
+    let selected = imported.try_exists()?;
+    let kept = local.try_exists()?;
+    anyhow::ensure!(
+        !(selected && kept),
+        "Conflicting library choices in {}. Both databases were preserved.",
+        root.display()
+    );
+    if selected {
+        anyhow::ensure!(
+            imported.is_file() && root.join("imported/library.db").is_file(),
+            "The selected imported library is missing or inaccessible."
+        );
+    } else if kept {
+        anyhow::ensure!(
+            local.is_file() && root.join("library.db").is_file(),
+            "The selected portable library is missing or inaccessible."
+        );
+    } else {
+        anyhow::ensure!(
+            !root.join("imported/library.db").try_exists()?,
+            "An unfinished import exists in {}. Preserve it before retrying.",
+            root.display()
+        );
     }
+    Ok(())
+}
 
+fn copy_into_portable(root: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+    if root.join("library.db").try_exists()? {
+        return Ok(());
+    }
     for source in sources {
-        for file in FILES {
-            let from = source.join(file);
-            if !from.is_file() {
-                continue;
-            }
-            match std::fs::copy(&from, root.join(file)) {
-                Ok(_) => log::info!(
-                    "portable install: copied {} into {}",
-                    from.display(),
-                    root.display()
-                ),
-                Err(err) => log::warn!(
-                    "portable install: could not copy {}: {err}; the platform copy \
-                     is still in place",
-                    from.display()
-                ),
-            }
+        let settings = source.join("settings.json");
+        if settings.is_file() && !root.join("settings.json").try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(root)?;
+            std::io::copy(&mut std::fs::File::open(settings)?, &mut file)?;
+            file.persist_noclobber(root.join("settings.json"))?;
         }
     }
+    for source in sources {
+        let from = source.join("library.db");
+        if from.try_exists()? {
+            crate::portable::copy_database(&from, &root.join("library.db"))?;
+            choose_library(root, None)?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_paths_and_conflict_resolution() {
+        // Run in a fresh test process: changing process-wide env while other
+        // tests use SQLite would make this test race them.
+        if std::env::var_os("PULSE_STORAGE_FIXTURE_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            for mode in ["native", "appimage", "override"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "legacy_migration::tests::profile_paths_and_conflict_resolution",
+                    ])
+                    .env("PULSE_STORAGE_FIXTURE_CHILD", dir.path())
+                    .env("XDG_DATA_HOME", dir.path().join("share"))
+                    .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                    .env("XDG_CACHE_HOME", dir.path().join("cache"))
+                    .env_remove("APPIMAGE")
+                    .env_remove("PULSE_HOME");
+                if mode != "native" {
+                    child.env("APPIMAGE", dir.path().join("portable/Pulse.AppImage"));
+                }
+                if mode == "override" {
+                    child.env("PULSE_HOME", dir.path().join("explicit"));
+                }
+                assert!(child.status().unwrap().success(), "{mode}");
+            }
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os("PULSE_STORAGE_FIXTURE_CHILD").unwrap());
+        let platform = dir.join("share/pulse-music");
+        let portable = dir.join("portable/data");
+        let db = platform.join("library.db");
+        if crate::paths::env_root().is_some() {
+            prepare().unwrap();
+            assert_eq!(crate::paths::library_dir().unwrap(), dir.join("explicit"));
+            assert_eq!(crate::paths::cache_dir(), dir.join("explicit/cache"));
+        } else if std::env::var_os("APPIMAGE").is_none() {
+            assert_eq!(crate::paths::library_dir().unwrap(), platform);
+            std::fs::create_dir_all(platform).unwrap();
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.execute_batch("CREATE TABLE test(value INTEGER); INSERT INTO test VALUES (8)")
+                .unwrap();
+        } else {
+            std::fs::create_dir_all(&portable).unwrap();
+            let local = portable.join("library.db");
+            std::fs::write(&local, b"keep this copy").unwrap();
+            let settings = dir.join("config/pulse-music/settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(settings, "system").unwrap();
+            std::fs::write(portable.join("settings.json"), "local").unwrap();
+            assert!(prepare().is_err());
+            assert_eq!(conflict(), Some((portable.clone(), db.clone())));
+            choose_library(&portable, Some(&db)).unwrap();
+            prepare().unwrap();
+            assert_eq!(std::fs::read(local).unwrap(), b"keep this copy");
+            assert_eq!(
+                crate::paths::library_dir().unwrap(),
+                portable.join("imported")
+            );
+            assert_eq!(
+                crate::paths::config_dir().unwrap(),
+                portable.join("imported")
+            );
+            assert_eq!(
+                std::fs::read_to_string(portable.join("imported/settings.json")).unwrap(),
+                "system"
+            );
+            assert_eq!(
+                std::fs::read_to_string(portable.join("settings.json")).unwrap(),
+                "local"
+            );
+            std::fs::File::create_new(portable.join("use-portable-library")).unwrap();
+            assert!(prepare().is_err());
+            assert!(db.exists());
+        }
+    }
+
     fn tmp_base(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pulse-migration-{}-{name}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pulse-migration-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -171,17 +319,21 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&portable).unwrap();
         std::fs::write(config.join("settings.json"), "{\"theme\":\"Nord\"}").unwrap();
-        std::fs::write(data.join("library.db"), "sqlite").unwrap();
+        let live = rusqlite::Connection::open(data.join("library.db")).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE songs(id INTEGER); INSERT INTO songs VALUES(42);").unwrap();
 
-        copy_into_portable(&portable, &[config.clone(), data.clone()]);
+        copy_into_portable(&portable, &[config.clone(), data.clone()]).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(portable.join("settings.json")).unwrap(),
             "{\"theme\":\"Nord\"}"
         );
         assert_eq!(
-            std::fs::read_to_string(portable.join("library.db")).unwrap(),
-            "sqlite"
+            rusqlite::Connection::open(portable.join("library.db"))
+                .unwrap()
+                .query_row("SELECT id FROM songs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            42
         );
         assert!(
             config.join("settings.json").is_file() && data.join("library.db").is_file(),
@@ -202,7 +354,7 @@ mod tests {
         std::fs::write(data.join("library.db"), "old library").unwrap();
         std::fs::write(portable.join("library.db"), "current library").unwrap();
 
-        copy_into_portable(&portable, &[data]);
+        copy_into_portable(&portable, &[data]).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(portable.join("library.db")).unwrap(),

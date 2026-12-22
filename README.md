@@ -1,14 +1,46 @@
 <div align="center">
 
-# 🎧 Pulse
+<img src="web/public/pulse.svg" alt="Pulse icon" width="96">
+
+# Pulse
 
 **A local-first music player for Linux.**
 
 One library. No account. No cloud.
 
-<img src="docs/screenshots/desktop.webp" alt="Pulse playing a track, cover art centred, transport along the bottom" width="100%">
+<img src="docs/screenshots/desktop.webp" alt="Pulse 6.0 with the Tokyo Night library, collapsible sidebar and playback controls" width="100%">
+
+<img src="docs/screenshots/desktop-lyrics.webp" alt="Lyrics panel beside the library" width="49%">
+<img src="docs/screenshots/rewind.webp" alt="Listening statistics and activity in Rewind" width="49%">
 
 </div>
+
+## Listening and discovery
+
+Open **Library** or press **Ctrl+B**. Choose a section or a discovery list.
+Use **Ctrl+K** for titles, artists, albums, playlist names, file paths and actions.
+Enter plays a track, Shift+Enter queues it next, Ctrl+Enter opens its album.
+The last five confirmed queries stay in settings until cleared in search.
+
+| Search | Meaning |
+|---|---|
+| `is:new` | Added in the last 14 days |
+| `is:recent`, `is:popular` | Played tracks ordered by recency or play count |
+| `is:forgotten` | At least three plays and no play in 180 days |
+| `is:unplayed format:flac` | FLAC files with no recorded plays |
+| `plays:5 radiohead` | Radiohead matches with at least five plays |
+| `is:no-art`, `is:no-tags` | Missing track artwork, or blank title or artist |
+
+Put filters before search words. **Save smart playlist** pins a query in the
+sidebar; open it again to evaluate the rules, queue matching tracks or remove it.
+Smart playlists store rules locally. An ordinary playlist stores track identities.
+
+Queue undo keeps one removal, reorder or clear. Adding songs, changing the
+playing track or replacing the queue expires that undo.
+
+The mini player uses the same window and transport. Scroll to change volume.
+For always-on-top on KDE, use the window menu's **Keep Above** option.
+Click the audio format to see the device, output mode and file location.
 
 ## Features
 
@@ -18,9 +50,11 @@ One library. No account. No cloud.
   ReplayGain, gapless playback, queue, shuffle, repeat and a full-screen cover
   view. Volume goes to 150% through a peak limiter, for quiet masters.
 - **Editing** — tag editor for a track or a whole album, cover art included.
-  Lyrics from tags, `.lrc` files or LRCLIB.
-- **Rewind** — plays, hours and top artists, albums and tracks for the last 90
-  days, counted from your own history.
+  Lyrics from tags, `.lrc` files or LRCLIB, plus local lyrics import and
+  per-track timing offsets.
+- **Rewind** — plays, hours and top artists, albums and tracks from today to
+  all time, with daily activity and JSON history export, counted from your own
+  history.
 - **Housekeeping** — duplicate finder by folder priority, rotated database
   backups, integrity report and portable export.
 - **Get music** — search Amazon Music, Qobuz, Tidal and friends through
@@ -51,7 +85,7 @@ started from — a bare binary or the AppImage itself.
 **Get music** is a handoff, not a downloader. Pulse builds the lucida.to page
 for your search and opens it in your browser; it never contacts lucida itself,
 never scrapes it, and keeps no record of what you looked for. Add a download
-folder in **Settings → Online** and whatever lands in it is indexed a few
+folder in **Settings → Connections** and whatever lands in it is indexed a few
 seconds later.
 
 ## Install
@@ -116,7 +150,7 @@ cd web && npm install && npm run build
 ## Phone remote
 
 An optional web UI, served by the player itself — same queue, same library, no
-second server. Turn it on in **Settings → Online → Remote control** and open the
+second server. Turn it on in **Settings → Connections → Remote control** and open the
 address it shows. Add `tailscale serve --bg 8770` if you want HTTPS and a home
 screen icon. Off by default, with an optional access token.
 
@@ -125,19 +159,41 @@ screen icon. Off by default, with an optional access token.
 | Key | Action |
 |---|---|
 | `Ctrl+K` | command palette |
+| `Ctrl+B` | library sidebar |
+| `Ctrl+M` | mini player / return to full size |
+| `Ctrl+Z` | undo last queue removal, reorder or clear |
+| `Alt+↑` / `Alt+↓` | move focused queue row |
+| `Delete` | remove focused queue row |
 | `Space` | play / pause |
 | `←` `→` | seek |
 | `Ctrl+←` `Ctrl+→` | previous / next track |
 | `↑` `↓` | volume |
 | `Q` | queue the hovered track to play next |
-| `Esc` | leave the cover view |
+| `Esc` | dismiss the active overlay, panel or cover view |
 | `F` | show / hide the cover view |
 | `L` | show / hide the lyrics panel |
 | `P` | show / hide the queue panel |
 | `S` | shuffle |
 | `R` | repeat mode |
 
-## Where things live
+## Storage, recovery and removal
+
+**Settings → Advanced** shows the active paths, library checks, backups and
+portable export. A writable AppImage uses adjacent `data/`; `PULSE_HOME`
+takes precedence. If Pulse finds both a portable and system database on
+upgrade, it asks which to keep using. Import creates `data/imported/library.db`
+with its own copy of system settings and a selection marker, preserving both originals. Keep the whole data folder
+together. Close Pulse before copying it. The adjacent `cache/` inside the data
+folder is disposable. Music files are separate and are never included in exports.
+
+To roll back, quit all copies first. Preserve the new data directory separately,
+then use the previous executable with a pre-upgrade copy of its data. A database
+restore takes effect on restart and keeps a `.replaced-…` snapshot. A schema
+upgrade keeps a `.bak-v…` snapshot. Keep settings and music folder paths with
+your backup. A database backup cannot undo changes made to audio file tags.
+To uninstall while keeping your library, remove only the executable and launcher.
+
+Native installs without overrides use these XDG defaults:
 
 | | Path |
 |---|---|
@@ -163,7 +219,7 @@ crates/          the player, library, indexer, audio, tag writer and friends
 web/             the phone UI (Svelte)
 ```
 
-Every crate has a `doc.md` beside its source.
+See [the 6.0 verification plan](PLAN.md) and [design rules](docs/DESIGN.md).
 
 ## License
 

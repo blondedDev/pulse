@@ -31,14 +31,14 @@ pub struct ToggleLyricsEvent {
 }
 
 pub struct Footer {
-    play_button: Entity<PlayButton>,
-    prev_button: Entity<PrevButton>,
-    next_button: Entity<NextButton>,
+    pub(crate) play_button: Entity<PlayButton>,
+    pub(crate) prev_button: Entity<PrevButton>,
+    pub(crate) next_button: Entity<NextButton>,
     pub shuffle_button: Entity<ShuffleButton>,
     repeat_button: Entity<RepeatButton>,
     volume_slider: Entity<Volume>,
     track_progress_slider: Entity<TrackProgressSlider>,
-    now_playing: Entity<NowPlaying>,
+    pub(crate) now_playing: Entity<NowPlaying>,
     show_queue: bool,
     show_lyrics: bool,
     show_repeat_shuffle: bool,
@@ -184,6 +184,18 @@ impl Render for Footer {
                             .child(
                                 div()
                                     .id("lyrics_toggle")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Lyrics")
+                                    .aria_toggled(if self.show_lyrics {
+                                        gpui::Toggled::True
+                                    } else {
+                                        gpui::Toggled::False
+                                    })
+                                    .focus_visible(|s| {
+                                        s.border_1().border_color(Colors::primary(cx))
+                                    })
                                     .size(px(34.))
                                     .flex()
                                     .items_center()
@@ -211,6 +223,18 @@ impl Render for Footer {
                             .child(
                                 div()
                                     .id("queue_toggle")
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Queue")
+                                    .aria_toggled(if self.show_queue {
+                                        gpui::Toggled::True
+                                    } else {
+                                        gpui::Toggled::False
+                                    })
+                                    .focus_visible(|s| {
+                                        s.border_1().border_color(Colors::primary(cx))
+                                    })
                                     .size(px(34.))
                                     .flex()
                                     .items_center()

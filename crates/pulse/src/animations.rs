@@ -13,8 +13,8 @@
 
 use std::time::Duration;
 
-use gpui::{px, Animation, AnimationExt, AnyElement, App, Div, ElementId, IntoElement, Styled};
 use gpui::ease_out_quint;
+use gpui::{Animation, AnimationExt, AnyElement, App, Div, ElementId, IntoElement, Styled, px};
 
 use crate::settings_store::{AnimationSettings, SettingsStore};
 
@@ -68,20 +68,12 @@ impl AnimationKind {
         }
     }
 
-    fn duration(self) -> Duration {
+    fn duration(self, motion: &gpui_component::theme::MotionTokens) -> Duration {
         match self {
-            // Matches the timer that drives the panel closing state machine.
-            Self::PanelSlide => Duration::from_millis(200),
-            Self::ViewFade => Duration::from_millis(140),
-            Self::TrackChange => Duration::from_millis(180),
-            Self::CoverMode => Duration::from_millis(240),
-            // The settings screen is a whole view: long enough to read as a
-            // transition, short enough not to sit between a click and its
-            // content.
-            Self::SettingsOpen => Duration::from_millis(200),
-            // Covers land one at a time from the background executor, so this
-            // is a settle, not a reveal.
-            Self::CoverFade => Duration::from_millis(160),
+            Self::PanelSlide | Self::TrackChange => motion.duration_normal,
+            Self::ViewFade | Self::CoverMode | Self::SettingsOpen | Self::CoverFade => {
+                motion.duration_slow
+            }
         }
     }
 
@@ -100,7 +92,8 @@ impl AnimationKind {
 /// How long this animation should run, or `None` when it should not run at all.
 pub fn duration(kind: AnimationKind, cx: &App) -> Option<Duration> {
     let prefs = cx.global::<SettingsStore>().animations();
-    (prefs.enabled && kind.switched_on(prefs)).then(|| kind.duration())
+    (prefs.enabled && kind.switched_on(prefs))
+        .then(|| kind.duration(&gpui_component::theme::Theme::global(cx).motion))
 }
 
 /// Duration for the panel slide, falling back to `ZERO` when it is off.
@@ -122,12 +115,19 @@ pub fn cover_fade(cx: &App) -> Option<Duration> {
 /// `id` is the trigger: a new id restarts the fade, the same id leaves the
 /// element alone. Pass something that identifies what the user is looking at
 /// (a tab, a track), not a per-frame counter, or it will animate forever.
-pub fn fade_in(kind: AnimationKind, id: impl Into<ElementId>, element: Div, cx: &App) -> AnyElement {
+pub fn fade_in(
+    kind: AnimationKind,
+    id: impl Into<ElementId>,
+    element: Div,
+    cx: &App,
+) -> AnyElement {
     match duration(kind, cx) {
         Some(ms) => element
-            .with_animation(id, Animation::new(ms).with_easing(ease_out_quint()), |el, delta| {
-                el.opacity(delta)
-            })
+            .with_animation(
+                id,
+                Animation::new(ms).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
             .into_any_element(),
         None => element.into_any_element(),
     }
@@ -147,9 +147,11 @@ pub fn rise_in(
     match duration(kind, cx) {
         Some(ms) => element
             .relative()
-            .with_animation(id, Animation::new(ms).with_easing(ease_out_quint()), move |el, delta| {
-                el.opacity(delta).top(px(distance * (1.0 - delta)))
-            })
+            .with_animation(
+                id,
+                Animation::new(ms).with_easing(ease_out_quint()),
+                move |el, delta| el.opacity(delta).top(px(distance * (1.0 - delta))),
+            )
             .into_any_element(),
         None => element.into_any_element(),
     }
@@ -186,7 +188,7 @@ mod tests {
         for kind in AnimationKind::ALL {
             assert!(!kind.label().is_empty());
             assert!(!kind.description().is_empty());
-            assert!(kind.duration() > Duration::ZERO);
+            assert!(kind.duration(&Default::default()) > Duration::ZERO);
         }
     }
 }

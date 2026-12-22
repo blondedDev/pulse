@@ -92,10 +92,10 @@ impl ArtCache {
         // `v2` because the old cache stored the unverified first hit forever.
         let key = format!("v2|{query_artist}|{album}");
         let now = unix_now();
-        if let Some(entry) = self.map.get(&key) {
-            if now.saturating_sub(entry.at) < CACHE_TTL.as_secs() {
-                return non_empty(&entry.url);
-            }
+        if let Some(entry) = self.map.get(&key)
+            && now.saturating_sub(entry.at) < CACHE_TTL.as_secs()
+        {
+            return non_empty(&entry.url);
         }
 
         let found = match lookup(&self.agent, query_artist, album) {
@@ -198,9 +198,7 @@ fn text_score(want: &str, candidate: &str, exact: i32, partial: i32) -> Option<i
 }
 
 fn is_decoy(normalized: &str) -> bool {
-    NOT_THE_ALBUM
-        .iter()
-        .any(|word| normalized.contains(word))
+    NOT_THE_ALBUM.iter().any(|word| normalized.contains(word))
 }
 
 fn normalize(name: &str) -> String {

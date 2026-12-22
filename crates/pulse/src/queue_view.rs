@@ -19,8 +19,7 @@ use gpui_component::{
 use crate::cover_art_cache::CoverArtCache;
 use crate::theme_colors::Colors;
 use crate::track_list::{
-    ROW_HOVER_GROUP, RowButtonColors, TrackRowBase, add_to_playlist_button,
-    track_duration,
+    ROW_HOVER_GROUP, RowButtonColors, TrackRowBase, add_to_playlist_button, track_duration,
 };
 use ui_components::cover_placeholder::cover_placeholder;
 
@@ -28,7 +27,7 @@ use crate::library_service::LibraryEvent;
 use crate::library_views::track_row::build_artist_map;
 use crate::localization::tr;
 use crate::panel_header::{panel_header_actions, panel_header_button, panel_header_with_subtitle};
-use crate::playback_queue::RemoveOutcome;
+
 use crate::playlist_popup::OpenAddToPlaylist;
 use crate::services::Services;
 use crate::settings_store::SettingsStore;
@@ -124,6 +123,8 @@ impl Track {
 
 pub struct QueueView {
     tracks: Vec<Track>,
+    selection: crate::track_list::Selection,
+    duration: i64,
     current_index: Option<usize>,
     is_playing: bool,
     visible: bool,
@@ -206,6 +207,8 @@ impl QueueView {
 
         let mut result = Self {
             tracks: Vec::new(),
+            selection: Default::default(),
+            duration: 0,
             current_index: None,
             is_playing,
             visible: false,
@@ -245,6 +248,7 @@ impl QueueView {
         let services = cx.global::<Services>();
         let queue = services.playback_queue.borrow();
         let new_tracks = queue.tracks_vec();
+        self.duration = queue.total_duration_ms();
         let new_index = queue.current_index();
         drop(queue);
         let is_same_queue = self.tracks.len() == new_tracks.len()
@@ -255,6 +259,7 @@ impl QueueView {
                 .all(|(x, y)| x.base.id == y.id);
 
         if force || !is_same_queue {
+            self.selection.clear();
             let artist_by_track = build_artist_map(&services.library, &new_tracks);
             let mut art_cache = services.cover_art_cache.borrow_mut();
 
@@ -293,7 +298,7 @@ impl QueueView {
 
 impl Render for QueueView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = queue_header(cx, !self.tracks.is_empty());
+        let header = queue_header(cx, !self.tracks.is_empty(), self.duration);
 
         if self.tracks.is_empty() {
             return queue_empty_state(cx, header);
@@ -301,7 +306,27 @@ impl Render for QueueView {
 
         let params = QueueRowParams::from_cx(cx);
 
-        v_flex().size_full().child(header).child(
+        let mut content = v_flex().size_full().child(header);
+        if !self.selection.is_empty() {
+            let selected = cx
+                .global::<Services>()
+                .playback_queue
+                .borrow()
+                .tracks_vec()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, t)| self.selection.contains(i as i64).then_some(t))
+                .collect();
+            content = content.child(crate::track_list::selection_bar(
+                selected,
+                cx.listener(|this, _, _, cx| {
+                    this.selection.clear();
+                    cx.notify();
+                }),
+                cx,
+            ));
+        }
+        content.child(
             v_flex()
                 .relative()
                 .flex_1()
@@ -340,6 +365,27 @@ fn queue_visible_range_row(
     h_flex()
         .id(ElementId::Integer(track_ix as u64))
         .group(ROW_HOVER_GROUP)
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::ListItem)
+        .aria_label(track.base.title.clone())
+        .focus_visible(|s| s.border_1().border_color(Colors::primary(cx)))
+        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+            let key = &event.keystroke;
+            match (key.modifiers.alt, key.key.as_str()) {
+                (true, "up") if track_ix > 0 => {
+                    crate::services::move_queue_index(cx, track_ix, track_ix - 1)
+                }
+                (true, "down") if track_ix + 1 < this.tracks.len() => {
+                    crate::services::move_queue_index(cx, track_ix, track_ix + 1)
+                }
+                (false, "delete") => crate::services::remove_queue_index(cx, track_ix),
+
+                _ => return,
+            }
+            cx.stop_propagation();
+            this.refresh_tracks(cx);
+        }))
         .w_full()
         .h(px(params.item_height))
         .pl_4()
@@ -349,6 +395,26 @@ fn queue_visible_range_row(
         .border_b(px(1.))
         .border_color(params.border)
         .when(is_current, |s| crate::track_list::current_row(s, cx))
+        .when(view.selection.contains(track_ix as i64), |s| {
+            s.bg(crate::track_list::selected_row_bg(cx))
+        })
+        .when(
+            view.current_index.is_some_and(|i| track_ix > i)
+                && cx
+                    .global::<Services>()
+                    .playback_queue
+                    .borrow()
+                    .pending_end()
+                    .is_some_and(|end| track_ix < end),
+            |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(Colors::primary(cx))
+                        .child("Next"),
+                )
+            },
+        )
         .hover(|s| s.bg(params.list_hover))
         .child(album_cover_cell(params, track.cover.clone()))
         .when_else(
@@ -434,29 +500,8 @@ fn queue_visible_range_row(
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    let services = cx.global::<Services>();
-                    let outcome = services
-                        .playback_queue
-                        .borrow_mut()
-                        .remove_track_at(track_ix);
-                    match outcome {
-                        RemoveOutcome::PlayNext(next) => {
-                            if this.is_playing {
-                                services.play_track(&next, cx);
-                            } else {
-                                services.load_track(&next, cx);
-                            }
-                        }
-                        RemoveOutcome::Stopped => {
-                            services
-                                .current_position_ms
-                                .store(0, std::sync::atomic::Ordering::Relaxed);
-                            services.stop_playback();
-                        }
-                        RemoveOutcome::Unaffected => {}
-                    }
+                    crate::services::remove_queue_index(cx, track_ix);
                     this.refresh_tracks(cx);
-                    crate::services::queue_mutated(cx);
                 }))
                 .child(
                     gpui::svg()
@@ -465,7 +510,15 @@ fn queue_visible_range_row(
                         .text_color(params.muted_fg),
                 ),
         )
-        .on_click(cx.listener(move |_this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let mods = window.modifiers();
+            if mods.shift || mods.control || mods.secondary() {
+                let indices = (0..this.tracks.len() as i64).collect::<Vec<_>>();
+                this.selection.click(&indices, track_ix, &mods);
+                cx.notify();
+                return;
+            }
+            this.selection.clear();
             let services = cx.global::<Services>();
             let mut queue = services.playback_queue.borrow_mut();
             let track = queue.play_track_at(track_ix).cloned();
@@ -502,13 +555,8 @@ fn queue_visible_range_row(
             if drag.from_ix == track_ix {
                 return;
             }
-            let services = cx.global::<Services>();
-            services
-                .playback_queue
-                .borrow_mut()
-                .move_track(drag.from_ix, track_ix);
+            crate::services::move_queue_index(cx, drag.from_ix, track_ix);
             this.refresh_tracks(cx);
-            crate::services::queue_mutated(cx);
         }))
 }
 
@@ -523,9 +571,32 @@ fn queue_empty_state(cx: &Context<QueueView>, header: Div) -> Div {
     )
 }
 
-fn queue_header(cx: &mut Context<QueueView>, has_tracks: bool) -> Div {
+fn queue_header(cx: &mut Context<QueueView>, has_tracks: bool, duration: i64) -> Div {
     let playlists_enabled = cx.global::<SettingsStore>().playlists_enabled();
     let actions = panel_header_actions()
+        .when(has_tracks, |d| {
+            d.child(
+                gpui_component::button::Button::new("queue-now")
+                    .label("Now")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.scroll_current_into_view();
+                        cx.notify();
+                    })),
+            )
+        })
+        .when(
+            cx.global::<Services>().playback_queue.borrow().can_undo(),
+            |d| {
+                d.child(
+                    gpui_component::button::Button::new("queue-undo")
+                        .label("Undo")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::services::undo_queue(cx);
+                            this.refresh_tracks(cx);
+                        })),
+                )
+            },
+        )
         .when(has_tracks && playlists_enabled, |d| {
             d.child(
                 panel_header_button(
@@ -562,32 +633,45 @@ fn queue_header(cx: &mut Context<QueueView>, has_tracks: bool) -> Div {
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let services = cx.global::<Services>();
-                    services.playback_queue.borrow_mut().clear();
-                    services
-                        .current_position_ms
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                    services.stop_playback();
+                    crate::services::clear_queue(cx);
                     this.refresh_tracks(cx);
-                    crate::services::queue_mutated(cx);
                 })),
             )
         });
-    panel_header_with_subtitle(tr().queue.clone(), queue_source_label(cx), actions, cx)
+    panel_header_with_subtitle(
+        tr().queue.clone(),
+        queue_source_label(cx, duration),
+        actions,
+        cx,
+    )
 }
 
 /// Where the queue came from, for the header: the album, playlist or folder it
 /// was built from. `None` when the queue has no nameable origin.
-fn queue_source_label(cx: &App) -> Option<SharedString> {
+fn queue_source_label(cx: &App, duration: i64) -> Option<SharedString> {
     let services = cx.global::<Services>();
     let queue = services.playback_queue.borrow();
-    match (queue.source_name(), queue.source()) {
+    let source = match (queue.source_name(), queue.source()) {
         (Some(name), _) => Some(name),
         // A queue restored from an older settings file has the source but not
         // its name; the one case worth spelling out is the whole library.
         (None, crate::playback_queue::QueueSource::AllTracks) => Some(tr().all_tracks.clone()),
         _ => None,
+    };
+    if queue.is_empty() {
+        return source;
     }
+    let minutes = duration / 60_000;
+    let name = source.map(|s| format!("{s} · ")).unwrap_or_default();
+    Some(
+        format!(
+            "{name}{} tracks · {}h {:02}m",
+            queue.len(),
+            minutes / 60,
+            minutes % 60
+        )
+        .into(),
+    )
 }
 
 fn album_cover_cell(params: &QueueRowParams, cover_img: Option<Arc<Image>>) -> AnyElement {

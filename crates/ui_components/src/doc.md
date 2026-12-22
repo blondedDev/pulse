@@ -10,6 +10,20 @@ can depend on it without cycles.
 - `slider.rs` — Horizontal slider with `live_update` and non-live modes, tooltip, thumb visibility.
 - `artist_avatar.rs` — Stacked 3‑cover composite (up to 3 `Arc<Image>` layers, oldest on top).
 - `cover_placeholder.rs` — `cover_placeholder(size, radius, bg, fg)` — inline SVG placeholder for missing album art.
+- `tokens.rs` — the spacing scale (`SPACE_XS` … `SPACE_XXL`). Radius and motion are not here: they are resolved on `Theme` and read from `cx.theme()`.
+
+---
+
+## Tokens
+
+Spacing is the only dimension `gpui-component` does not resolve into `Theme`:
+the theme *schema* accepts a `spacing` block, but the resolved struct in 0.7.0
+carries `radius`, `radius_lg`, `focus_ring` and `motion` and no spacing field.
+So the scale lives in `tokens.rs` and everything else is read from the theme.
+
+The steps are `rems`, not `px`, because `settings_store` writes the UI-scale
+setting into `Theme::font_size` — a rem scale follows that setting, a pixel
+scale does not. `docs/DESIGN.md` has the table and the rules (R2–R4).
 
 ---
 

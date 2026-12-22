@@ -76,7 +76,7 @@ pub struct PlaylistsView {
     rename_has_text: bool,
     rename_input: Entity<InputState>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
-    scroll_handle: VirtualListScrollHandle,
+    pub(super) scroll_handle: VirtualListScrollHandle,
     _subscription: Subscription,
     _create_subscription: Subscription,
     _rename_subscription: Subscription,
@@ -328,10 +328,7 @@ impl Render for PlaylistsView {
                     .child(tr().no_playlists_match.clone())
                     .into_any_element()
             };
-            return v_flex()
-                .size_full()
-                .children(new_row)
-                .child(body);
+            return v_flex().size_full().children(new_row).child(body);
         }
 
         let params = PlaylistRowParams {
@@ -342,36 +339,33 @@ impl Render for PlaylistsView {
             icon_btn_hover,
         };
         let item_sizes = self.item_sizes.clone();
-        v_flex()
-            .size_full()
-            .children(new_row)
-            .child(
-                v_flex()
-                    .relative()
-                    .flex_1()
-                    .child(
-                        v_virtual_list(
-                            cx.entity().clone(),
-                            "playlists_list",
-                            item_sizes,
-                            move |view, visible_range, _window, cx| {
-                                visible_range
-                                    .map(|ix| match view.items[ix] {
-                                        PlaylistItem::TopPadding => {
-                                            div().w_full().h(px(TOP_PADDING)).into_any_element()
-                                        }
-                                        PlaylistItem::Playlist(row_ix) => {
-                                            playlist_row(view, row_ix, &params, cx)
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                            },
-                        )
-                        .track_scroll(&self.scroll_handle)
-                        .flex_1(),
+        v_flex().size_full().children(new_row).child(
+            v_flex()
+                .relative()
+                .flex_1()
+                .child(
+                    v_virtual_list(
+                        cx.entity().clone(),
+                        "playlists_list",
+                        item_sizes,
+                        move |view, visible_range, _window, cx| {
+                            visible_range
+                                .map(|ix| match view.items[ix] {
+                                    PlaylistItem::TopPadding => {
+                                        div().w_full().h(px(TOP_PADDING)).into_any_element()
+                                    }
+                                    PlaylistItem::Playlist(row_ix) => {
+                                        playlist_row(view, row_ix, &params, cx)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        },
                     )
-                    .scrollbar(&self.scroll_handle, ScrollbarAxis::Vertical),
-            )
+                    .track_scroll(&self.scroll_handle)
+                    .flex_1(),
+                )
+                .scrollbar(&self.scroll_handle, ScrollbarAxis::Vertical),
+        )
     }
 }
 
@@ -636,7 +630,8 @@ fn playlist_row(
         .rounded_full()
         .cursor_pointer()
         .when(!pending_delete, |d| {
-            d.opacity(0.).group_hover(ROW_HOVER_GROUP, |s| s.opacity(1.))
+            d.opacity(0.)
+                .group_hover(ROW_HOVER_GROUP, |s| s.opacity(1.))
         })
         .hover(|s| s.bg(p.icon_btn_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

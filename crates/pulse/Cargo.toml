@@ -32,7 +32,7 @@ flume = "0.12.0"
 notify = "8"
 rlimit = "0.11"
 anyhow.workspace = true
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 dirs = "6"
 ui_components = { path = "../ui_components" }
@@ -50,6 +50,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 
 interprocess = "2"
+tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 
 [package.metadata.packager]
 product-name = "Pulse"
@@ -104,4 +106,3 @@ workspace = true
 
 [dev-dependencies]
 rstest = "0.26"
-tempfile = "3"

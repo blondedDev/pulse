@@ -191,7 +191,7 @@ impl CoverSkin {
         self.rebase(cx);
         self.cover_l = cover_l;
         if let Some(cover_l) = cover_l {
-            self.staged = relit(&self.base, anchors(&self.base, cover_l));
+            self.staged = relit(&self.base, anchors(&self.base, cover_l.min(0.40)));
         }
         self.write(target, animate, cx);
     }

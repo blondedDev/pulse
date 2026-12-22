@@ -3,6 +3,9 @@ use gpui::{App, KeyBinding, actions};
 actions!(
     pulse,
     [
+        ToggleSidebar,
+        ToggleMini,
+        UndoQueue,
         SeekForward,
         SeekBackward,
         NextTrack,
@@ -28,6 +31,9 @@ pub fn init(cx: &mut App) {
     let (next, prev) = ("ctrl-right", "ctrl-left");
 
     cx.bind_keys([
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some(BINDING)),
+        KeyBinding::new("ctrl-m", ToggleMini, Some(BINDING)),
+        KeyBinding::new("ctrl-z", UndoQueue, Some(BINDING)),
         KeyBinding::new("right", SeekForward, Some(BINDING)),
         KeyBinding::new("left", SeekBackward, Some(BINDING)),
         KeyBinding::new(next, NextTrack, Some(BINDING)),
@@ -48,5 +54,4 @@ pub fn init(cx: &mut App) {
         // On the row under the cursor, like the hover buttons do.
         KeyBinding::new("q", PlayNextHovered, Some(BINDING)),
     ]);
-
 }

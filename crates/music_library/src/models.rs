@@ -100,7 +100,9 @@ impl ReplayGain {
         } else {
             (self.track_gain, self.album_gain)
         };
-        first.or(second).filter(|db| db.is_finite() && *db <= MAX_GAIN_DB)
+        first
+            .or(second)
+            .filter(|db| db.is_finite() && *db <= MAX_GAIN_DB)
     }
 
     /// The linear multiplier to put in the signal path.
@@ -222,8 +224,8 @@ pub fn split_folder_path(path: &str, separator: char) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_folder_path;
     use super::ReplayGain;
+    use super::split_folder_path;
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.001
@@ -532,6 +534,9 @@ pub struct RecentPlay {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackListing {
+    pub path: String,
+    pub has_cover: bool,
+    pub added_at: i64,
     pub track_id: i64,
     pub title: String,
     pub artist: String,

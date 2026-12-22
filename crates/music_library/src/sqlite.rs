@@ -15,9 +15,8 @@ use crate::error::{LibraryError, Result};
 use crate::migrations::MIGRATIONS;
 use crate::models::{
     AlbumSearchEntry, AlbumSummary, ArtistGrouping, ArtistSummary, CoverArt, FolderSummary,
-    IntegrityReport, LocalFolder, NewPlay, NewTrack, PlayTally,
-    PlaylistSummary, RecentPlay, ScanTrack, SourceSummary, StoredLyrics, Track,
-    TrackListing, ListeningStats, StatEntry,
+    IntegrityReport, ListeningStats, LocalFolder, NewPlay, NewTrack, PlayTally, PlaylistSummary,
+    RecentPlay, ScanTrack, SourceSummary, StatEntry, StoredLyrics, Track, TrackListing,
 };
 use crate::repository::{LibraryRepository, ScanWrite};
 
@@ -230,29 +229,6 @@ pub struct SqliteLibrary {
     db_path: PathBuf,
 }
 
-/// Remove the SQLite database and its WAL sidecar files. Used when an
-/// incompatible on-disk schema is detected (no users → no migrations).
-fn remove_db_files(db_path: &Path) {
-    let _ = std::fs::remove_file(db_path);
-    for suffix in ["-wal", "-shm"] {
-        let mut sidecar = db_path.as_os_str().to_owned();
-        sidecar.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(sidecar));
-    }
-}
-
-fn premigration_schema(db_path: &Path) -> bool {
-    let Ok(conn) = Connection::open(db_path) else {
-        return false;
-    };
-    let Ok(version) = conn.query_row("SELECT user_version FROM pragma_user_version", [], |row| {
-        row.get::<_, i64>(0)
-    }) else {
-        return false;
-    };
-    version == 0
-}
-
 fn apply_pragmas(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     // WAL lets the scan-writer connection commit concurrently with UI reads on
@@ -463,6 +439,12 @@ fn backup_before_migration(conn: &Connection, db_path: &Path, version: i32) -> R
     let partial = sidecar(db_path, &format!(".bak-v{version}.partial"));
     let _ = std::fs::remove_file(&partial);
     conn.execute("VACUUM INTO ?1", [partial.to_string_lossy().into_owned()])?;
+    let verify = Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = verify.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(LibraryError::InvalidData(check));
+    }
+    drop(verify);
     std::fs::rename(&partial, &target)?;
     Ok(())
 }
@@ -507,7 +489,12 @@ fn prune_backups(dir: &Path, stem: &str, retain: usize) {
 /// swept together — otherwise they would sit in the directory forever, since
 /// nothing else in this crate looks at them.
 fn partial_owner(name: &str) -> Option<&str> {
-    for suffix in [".partial-journal", ".partial-wal", ".partial-shm", ".partial"] {
+    for suffix in [
+        ".partial-journal",
+        ".partial-wal",
+        ".partial-shm",
+        ".partial",
+    ] {
         if let Some(base) = name.strip_suffix(suffix) {
             return Some(base);
         }
@@ -557,14 +544,47 @@ fn apply_pending_restore(db_path: &Path) -> Result<Option<PathBuf>> {
         );
         return Ok(None);
     }
+    // Verify a complete replacement on the same filesystem before touching
+    // the live database. A failed copy must never leave a half-written file.
+    let parent = db_path.parent().unwrap_or(Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    std::fs::copy(&backup, staged.path())?;
+    let verify =
+        Connection::open_with_flags(staged.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: i32 = verify.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let check: String = verify.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if check != "ok"
+        || version <= 0
+        || version > MIGRATIONS.last().map_or(0, |(v, _)| *v)
+        || !verify.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='tracks')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(LibraryError::InvalidData(
+            "Backup is damaged or incompatible. Current library preserved.".into(),
+        ));
+    }
+    drop(verify);
+    staged.as_file().sync_all()?;
     let aside = sidecar(db_path, &format!(".replaced-{}", unix_now()));
-    if db_path.exists() {
-        std::fs::rename(db_path, &aside)?;
+    if db_path.try_exists()? {
+        // A successful switch out of WAL checkpoints committed frames and
+        // refuses the restore if another client still has the database open.
+        let live = Connection::open(db_path)?;
+        let mode: String = live.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        if mode != "delete" {
+            return Err(LibraryError::InvalidData(
+                "Close other library users before restoring.".into(),
+            ));
+        }
+        drop(live);
+        let mut saved = std::fs::File::create_new(&aside)?;
+        std::io::copy(&mut std::fs::File::open(db_path)?, &mut saved)?;
+        saved.sync_all()?;
     }
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(sidecar(db_path, suffix));
-    }
-    std::fs::copy(&backup, db_path)?;
+    staged.persist(db_path).map_err(|error| error.error)?;
     log::warn!(
         "library: restored {}; the database it replaced is at {}",
         backup.display(),
@@ -1152,94 +1172,25 @@ impl SqliteLibrary {
         };
         std::fs::create_dir_all(&db_dir)?;
 
-        let db_path = db_dir.join("library.db");
-        // Before anything opens a connection: a restore requested from the UI is
-        // applied here, because this is the only safe moment to swap the file.
-        if let Err(err) = apply_pending_restore(&db_path) {
-            log::error!("library: could not apply the pending restore: {err}");
-        }
-        if db_path.exists() && premigration_schema(&db_path) {
-            let check = Connection::open(&db_path);
-            if let Ok(check_conn) = check {
-                let has_cover_art: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cover_art')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                let has_liked: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tracks') WHERE name='liked')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                let has_playlists: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='playlists')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                let has_playlist_unique: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_playlist_tracks_pair')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                let has_scan_meta: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_meta')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                let has_bitrate: bool = check_conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tracks') WHERE name='bitrate')",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .map(|c| c > 0)
-                    .unwrap_or(false);
-                drop(check_conn);
-                if !has_cover_art
-                    || !has_liked
-                    || !has_playlists
-                    || !has_playlist_unique
-                    || !has_scan_meta
-                    || !has_bitrate
-                {
-                    remove_db_files(&db_path);
-                }
-            }
-        }
-
-        let conn = Connection::open(&db_path)?;
-        apply_pragmas(&conn)?;
-        let lib = Self {
-            conn: Mutex::new(conn),
-            db_path,
-        };
-        lib.run_migrations()?;
-        Ok(lib)
+        Self::open_at(db_dir.join("library.db"))
     }
 
     pub fn open_at(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let db_dir = path.parent().unwrap_or(path);
         std::fs::create_dir_all(db_dir)?;
-        if let Err(err) = apply_pending_restore(path) {
-            log::error!("library: could not apply the pending restore: {err}");
-        }
+        apply_pending_restore(path)?;
         let conn = Connection::open(path)?;
+        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let latest = MIGRATIONS.last().map_or(0, |(version, _)| *version);
+        if version > latest || version < 0 {
+            return Err(LibraryError::InvalidData(format!(
+                "Unsupported library version {version}. Open it with a compatible Pulse version."
+            )));
+        }
+        if version == 0 && conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')", [], |r| r.get::<_,bool>(0))? {
+            return Err(LibraryError::InvalidData(format!("Unversioned library at {}. The original was preserved. Open a separate library or recover from a backup.",path.display())));
+        }
         apply_pragmas(&conn)?;
         let lib = Self {
             conn: Mutex::new(conn),
@@ -2971,7 +2922,10 @@ impl LibraryRepository for SqliteLibrary {
     }
 
     fn request_restore(&self, backup: &Path) -> Result<()> {
-        std::fs::write(restore_marker(&self.db_path), backup.to_string_lossy().as_bytes())?;
+        std::fs::write(
+            restore_marker(&self.db_path),
+            backup.to_string_lossy().as_bytes(),
+        )?;
         Ok(())
     }
 
@@ -3099,7 +3053,7 @@ impl LibraryRepository for SqliteLibrary {
                  WHERE aa.album_id = t.album_id ORDER BY aa.position LIMIT 1),
                 COALESCE(t.year, al.year),
                 COALESCE(s.plays, 0),
-                s.last_played
+                s.last_played, t.path, t.cover_art_id IS NOT NULL, COALESCE(m.created_at,0)
             FROM tracks t
             LEFT JOIN media_items m ON m.id = t.id
             LEFT JOIN albums al ON al.id = t.album_id
@@ -3109,6 +3063,9 @@ impl LibraryRepository for SqliteLibrary {
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(TrackListing {
+                path: row.get(9)?,
+                has_cover: row.get(10)?,
+                added_at: row.get(11)?,
                 track_id: row.get(0)?,
                 title: row.get(1)?,
                 artist: row.get(2)?,
@@ -4113,7 +4070,11 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["apple".to_string(), "Mango".to_string(), "Zebra".to_string()]
+            vec![
+                "apple".to_string(),
+                "Mango".to_string(),
+                "Zebra".to_string()
+            ]
         );
     }
 
@@ -4164,9 +4125,7 @@ mod tests {
             conn.last_insert_rowid()
         };
         let artist = lib.upsert_artist("The Band").unwrap();
-        let big = lib
-            .upsert_album("Big", Some(1999), Some(cover_id))
-            .unwrap();
+        let big = lib.upsert_album("Big", Some(1999), Some(cover_id)).unwrap();
         let small = lib.upsert_album("Small", Some(2020), None).unwrap();
         // The tile reads the album's credited artist, which is a separate
         // relation from the track artists a scan also fills in.
@@ -4374,7 +4333,10 @@ mod tests {
 
         assert_eq!(
             direct,
-            vec!["/music/Rock/a.flac".to_string(), "/music/Rock/b.flac".to_string()]
+            vec![
+                "/music/Rock/a.flac".to_string(),
+                "/music/Rock/b.flac".to_string()
+            ]
         );
         // The subtree query is untouched and still sees everything.
         assert_eq!(lib.tracks_in_folder("/music/Rock").unwrap().len(), 3);
@@ -4516,7 +4478,10 @@ mod tests {
 
         let rows = lib.tracks_in_folder("/a").unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].available, "the drive is unplugged, not the file gone");
+        assert!(
+            !rows[0].available,
+            "the drive is unplugged, not the file gone"
+        );
     }
 
     #[test]

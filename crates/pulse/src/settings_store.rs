@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{App, BackgroundExecutor, Global, Pixels, px};
+use gpui::{App, Global, Pixels, px};
 use gpui_component::{
     WindowExt,
     notification::Notification,
@@ -347,6 +347,8 @@ pub struct PlaybackState {
     #[serde(default)]
     pub current_index: Option<usize>,
     #[serde(default)]
+    pub queue_tail: Option<usize>,
+    #[serde(default)]
     pub position_ms: u64,
     #[serde(default)]
     pub shuffle: bool,
@@ -461,8 +463,28 @@ impl ReplayGainMode {
     pub const ALL: [Self; 3] = [Self::Off, Self::Track, Self::Album];
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub window: Option<(f32, f32)>,
+    pub scroll_y: f32,
+    pub sidebar: bool,
+    pub cover: bool,
+    pub lyrics: bool,
+    pub queue: bool,
+    pub tab: Option<crate::library_views::library_view::LibraryRootTab>,
+    pub target: Option<crate::library_views::library_view::RedoTarget>,
+    pub filter: String,
+    pub lyric_choices: std::collections::BTreeMap<i64, String>,
+    pub lyrics_offsets: std::collections::BTreeMap<i64, i32>,
+    pub smart: Vec<String>,
+    pub recent: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
+    #[serde(default)]
+    pub session: Session,
     #[serde(default)]
     pub dynamic_theme: bool,
     #[serde(default)]
@@ -474,12 +496,14 @@ pub struct UserSettings {
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
+    pub last_audible: Option<f32>,
+    #[serde(default)]
     pub replaygain: ReplayGainMode,
     /// Cap a positive gain at the headroom the track's peak allows.
     #[serde(default = "default_true")]
     pub replaygain_prevent_clipping: bool,
     #[serde(default)]
-    pub playback: PlaybackState,
+    pub playback: std::sync::Arc<PlaybackState>,
     #[serde(default)]
     pub show_hog_button: bool,
     #[serde(default)]
@@ -633,13 +657,15 @@ pub struct UserSettings {
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
+            session: Session::default(),
             dynamic_theme: false,
             music_folders: Vec::new(),
             duplicate_priority: Vec::new(),
             volume: 1.0,
+            last_audible: None,
             replaygain: ReplayGainMode::Off,
             replaygain_prevent_clipping: true,
-            playback: PlaybackState::default(),
+            playback: Default::default(),
             show_hog_button: false,
             show_device_picker: false,
             show_repeat_shuffle: true,
@@ -780,6 +806,9 @@ pub struct SettingsStore {
     pub settings: UserSettings,
     path: PathBuf,
     save_tx: Option<flume::Sender<SaveRequest>>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    pub save_failure: Option<String>,
+    pub scroll: Option<gpui::ScrollHandle>,
 }
 
 impl Global for SettingsStore {}
@@ -812,9 +841,11 @@ fn write_settings(path: &Path, settings: &UserSettings) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, path)?;
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+    tmp.write_all(json.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
     Ok(())
 }
 
@@ -842,8 +873,12 @@ fn read_settings(path: &Path) -> UserSettings {
     match serde_json::from_str(&raw) {
         Ok(settings) => settings,
         Err(e) => {
-            let kept = path.with_extension("json.unreadable");
-            let _ = std::fs::remove_file(&kept);
+            let mut kept = path.with_extension("json.unreadable");
+            let mut index = 0;
+            while kept.exists() {
+                index += 1;
+                kept = path.with_extension(format!("json.unreadable.{index}"));
+            }
             match std::fs::rename(path, &kept) {
                 Ok(()) => log::error!(
                     "settings: {} is not valid JSON ({e}); kept it at {} and starting from defaults",
@@ -872,44 +907,48 @@ impl SettingsStore {
             settings,
             path,
             save_tx: None,
+            writer: None,
+            save_failure: None,
+            scroll: None,
         }
     }
 
-    pub fn start_background_writer(&mut self, executor: BackgroundExecutor) {
+    pub fn start_background_writer(&mut self) -> flume::Receiver<Option<String>> {
+        let (status, events) = flume::unbounded();
+
         let (tx, rx) = flume::unbounded::<SaveRequest>();
         self.save_tx = Some(tx);
         let path = self.path.clone();
-        executor
-            .spawn(async move {
-                while let Ok(mut request) = rx.recv_async().await {
-                    // A playback write is only the queue index and a position:
-                    // it changes on every track transition, so it waits for a
-                    // quiet moment instead of hitting the disk each time. A
-                    // debounced request is still written, just later; anything
-                    // the user actually toggled goes straight through.
-                    if request.deferred() {
-                        let deadline = Instant::now() + PLAYBACK_SAVE_DELAY;
-                        while let Ok(next) = rx.recv_deadline(deadline) {
-                            let immediate = !next.deferred();
-                            request = next;
-                            if immediate {
-                                break;
-                            }
-                        }
-                    }
-                    while let Ok(newer) = rx.try_recv() {
-                        let immediate = !newer.deferred();
-                        request = newer;
+        self.writer = Some(std::thread::spawn(move || {
+            let mut failed = false;
+            while let Ok(mut request) = rx.recv() {
+                // A playback write is only the queue index and a position:
+                // it changes on every track transition, so it waits for a
+                // quiet moment instead of hitting the disk each time. A
+                // debounced request is still written, just later; anything
+                // the user actually toggled goes straight through.
+                if request.deferred() {
+                    let deadline = Instant::now() + PLAYBACK_SAVE_DELAY;
+                    while let Ok(next) = rx.recv_deadline(deadline) {
+                        let immediate = !next.deferred();
+                        request = next;
                         if immediate {
                             break;
                         }
                     }
-                    if let Err(e) = write_settings(&path, request.settings()) {
-                        log::error!("settings: background save failed: {e}");
-                    }
                 }
-            })
-            .detach();
+                // A later snapshot includes all preceding changes.
+                while let Ok(newer) = rx.try_recv() {
+                    request = newer;
+                }
+                let error = write_settings(&path, request.settings()).err();
+                if error.is_some() || failed {
+                    failed = error.is_some();
+                    let _ = status.send(error.map(|e| e.to_string()));
+                }
+            }
+        }));
+        events
     }
 
     fn default_path() -> PathBuf {
@@ -928,10 +967,11 @@ impl SettingsStore {
     fn enqueue(&self, playback_only: bool) -> anyhow::Result<()> {
         match &self.save_tx {
             Some(tx) => {
-                let _ = tx.send(SaveRequest {
+                tx.send(SaveRequest {
                     settings: self.settings.clone(),
                     playback_only,
-                });
+                })
+                .map_err(|_| anyhow::anyhow!("Settings writer stopped"))?;
                 Ok(())
             }
             None => write_settings(&self.path, &self.settings),
@@ -956,6 +996,7 @@ impl SettingsStore {
     /// Back to the default window preset and the default custom size, for a
     /// window that opened somewhere unusable.
     pub fn reset_window_size(&mut self) -> anyhow::Result<()> {
+        self.settings.session.window = None;
         self.settings.window_preset = WindowPreset::default();
         self.settings.custom_window_width = default_custom_window_width();
         self.settings.custom_window_height = default_custom_window_height();
@@ -963,8 +1004,14 @@ impl SettingsStore {
     }
 
     pub fn save_playback_blocking(&mut self, playback: PlaybackState) -> anyhow::Result<()> {
-        self.settings.playback = playback;
+        self.settings.playback = playback.into();
+        self.settings.session.scroll_y = self.scroll.as_ref().map_or(0., |s| s.offset().y.into());
         self.save_tx = None;
+        if let Some(writer) = self.writer.take()
+            && writer.join().is_err()
+        {
+            log::error!("Settings writer stopped unexpectedly; attempting final save");
+        }
         write_settings(&self.path, &self.settings)
     }
 
@@ -1003,7 +1050,7 @@ impl SettingsStore {
     }
 
     pub fn set_playback(&mut self, state: PlaybackState) -> anyhow::Result<()> {
-        self.settings.playback = state;
+        self.settings.playback = state.into();
         // Deferred: see `SaveRequest`. The quit path uses
         // `save_playback_blocking`, which writes synchronously.
         self.enqueue(true)
@@ -1042,7 +1089,10 @@ impl SettingsStore {
 
     pub fn set_volume(&mut self, volume: f32) -> anyhow::Result<()> {
         self.settings.volume = volume.clamp(0.0, audio_output::MAX_VOLUME);
-        self.save()
+        if self.settings.volume > 0.0 {
+            self.settings.last_audible = Some(self.settings.volume);
+        }
+        self.enqueue(true)
     }
 
     pub fn show_hog_button(&self) -> bool {
@@ -1161,7 +1211,10 @@ impl SettingsStore {
         &self.settings.discord_presence
     }
 
-    pub fn set_discord_presence(&mut self, presence: discord::PresenceSettings) -> anyhow::Result<()> {
+    pub fn set_discord_presence(
+        &mut self,
+        presence: discord::PresenceSettings,
+    ) -> anyhow::Result<()> {
         self.settings.discord_presence = presence;
         self.save()
     }
@@ -1482,6 +1535,8 @@ impl SettingsStore {
     }
 
     pub fn set_startup_tab(&mut self, tab: StartupTab) -> anyhow::Result<()> {
+        self.settings.session.tab = None;
+        self.settings.session.target = None;
         self.settings.startup_tab = tab;
         self.save()
     }
@@ -1491,6 +1546,7 @@ impl SettingsStore {
     }
 
     pub fn set_window_preset(&mut self, preset: WindowPreset) -> anyhow::Result<()> {
+        self.settings.session.window = None;
         self.settings.window_preset = preset;
         self.save()
     }
@@ -1503,6 +1559,7 @@ impl SettingsStore {
     }
 
     pub fn set_custom_window_size(&mut self, width: f32, height: f32) -> anyhow::Result<()> {
+        self.settings.session.window = None;
         let w = sane_dimension(width, WINDOW_MIN_WIDTH);
         let h = sane_dimension(height, WINDOW_MIN_HEIGHT);
         self.settings.custom_window_width = w;
@@ -1606,6 +1663,10 @@ fn reassert_font_scale(cx: &mut App) {
 /// runtime and calls back here to restore the original palette.
 pub fn apply_base_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
+    let theme = Theme::global_mut(cx);
+    crate::theme_colors::tokyo_night(&mut theme.colors);
+    theme.tokens = gpui_component::theme::ThemeTokens::from(&theme.colors);
+    Theme::sync_base(cx);
     Theme::global_mut(cx).scrollbar_mode = ScrollbarMode::Scrolling;
     reassert_font_scale(cx);
 }
@@ -1637,6 +1698,48 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn failed_writes_are_reported_and_retry_clears_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let mut store = SettingsStore::load_from(file.clone());
+        let events = store.start_background_writer();
+        std::fs::create_dir(&file).unwrap();
+        store.save().unwrap();
+        assert!(
+            events
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_dir(&file).unwrap();
+        store.save().unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        store.save_playback_blocking(Default::default()).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drains_queued_writes_before_last_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut store = SettingsStore::load_from(path.clone());
+        let events = store.start_background_writer();
+        store.set_volume(0.32).unwrap();
+        store.set_volume(0.).unwrap();
+        store.set_playback(PlaybackState::default()).unwrap();
+        store
+            .save_playback_blocking(PlaybackState {
+                position_ms: 12345,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        let restored = read_settings(&path);
+        assert_eq!(restored.playback.position_ms, 12345);
+        assert_eq!(restored.last_audible, Some(0.32));
+        assert_eq!(restored.volume, 0.);
+    }
 
     fn tmp_settings_path() -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1920,10 +2023,12 @@ mod tests {
             bass_reaction: BassReactionSettings::default(),
             export_include_settings: true,
             export_include_library: false,
+            session: Session::default(),
             dynamic_theme: false,
             music_folders: vec![],
             duplicate_priority: vec!["/music/FLAC".into()],
             volume: 0.42,
+            last_audible: Some(0.42),
             replaygain: ReplayGainMode::Track,
             replaygain_prevent_clipping: false,
             playback: PlaybackState {
@@ -1931,12 +2036,14 @@ mod tests {
                 queue: vec![entry.clone()],
                 original_queue: Some(vec![entry]),
                 current_index: Some(0),
+                queue_tail: None,
                 position_ms: 12_345,
                 shuffle: true,
                 repeat: RepeatModePersist::All,
                 source: QueueSourcePersist::Playlist(7),
                 custom: true,
-            },
+            }
+            .into(),
             show_hog_button: true,
             show_device_picker: true,
             show_repeat_shuffle: true,
@@ -2142,7 +2249,10 @@ mod tests {
         let settings = UserSettings::default();
         assert!((settings.blur_intensity - 6.0).abs() < f32::EPSILON);
         assert!((settings.blur_interface_opacity - 0.0).abs() < f32::EPSILON);
-        assert!(matches!(settings.blur_background, BlurBackground::CoverView));
+        assert!(matches!(
+            settings.blur_background,
+            BlurBackground::CoverView
+        ));
     }
 
     /// A reset is not a factory wipe: the folder list is what makes the library

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use music_library::Track;
 use gpui::SharedString;
+use music_library::Track;
 use rand::seq::SliceRandom;
 
 use crate::settings_store::QueueRef;
@@ -35,7 +35,9 @@ impl RepeatMode {
     }
 }
 
+#[derive(Clone)]
 pub struct PlaybackQueue {
+    undo: Option<Box<Self>>,
     tracks: Vec<Rc<Track>>,
     original_order: Option<Vec<Rc<Track>>>,
     current_index: Option<usize>,
@@ -61,6 +63,7 @@ pub struct QueueRestore {
     pub tracks: Vec<Rc<Track>>,
     pub original_order: Option<Vec<Rc<Track>>>,
     pub current_index: Option<usize>,
+    pub queue_tail: Option<usize>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub source: QueueSource,
@@ -95,6 +98,7 @@ pub enum RemoveOutcome {
 impl PlaybackQueue {
     pub fn new() -> Self {
         Self {
+            undo: None,
             tracks: Vec::new(),
             original_order: None,
             current_index: None,
@@ -112,6 +116,7 @@ impl PlaybackQueue {
     }
 
     pub fn set_tracks_with_source(&mut self, tracks: Vec<Rc<Track>>, source: QueueSource) {
+        self.undo = None;
         self.tracks = playable(tracks);
         self.original_order = None;
         self.current_index = None;
@@ -125,7 +130,25 @@ impl PlaybackQueue {
     }
 
     pub fn clear(&mut self) {
+        if self.is_empty() {
+            return;
+        }
+        let previous = self.snapshot();
         self.set_tracks(Vec::new());
+        self.undo = Some(previous);
+    }
+
+    fn snapshot(&mut self) -> Box<Self> {
+        self.undo = None;
+        Box::new(self.clone())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    pub fn take_undo(&mut self) -> Option<Self> {
+        self.undo.take().map(|previous| *previous)
     }
 
     /// Set tracks and immediately mark `index` as the current position,
@@ -139,7 +162,9 @@ impl PlaybackQueue {
         index: usize,
         source: QueueSource,
     ) -> Option<&Rc<Track>> {
+        self.undo = None;
         self.original_order = None;
+        self.queue_tail = None;
         self.source = source;
         self.source_name = None;
         self.custom = false;
@@ -183,6 +208,8 @@ impl PlaybackQueue {
     /// snapshot becomes the new `original_order` and is reshuffled so
     /// `set_shuffle(false)` can still restore a meaningful order later.
     pub fn refresh_keeping_current(&mut self, new_tracks: Vec<Rc<Track>>) {
+        self.undo = None;
+        self.queue_tail = None;
         let current_id = self.current_track().map(|t| t.id);
         self.tracks = playable(new_tracks);
         self.custom = false;
@@ -198,6 +225,8 @@ impl PlaybackQueue {
         &mut self,
         fresh: &std::collections::HashMap<(String, i32), Rc<Track>>,
     ) {
+        self.undo = None;
+        let old_len = self.tracks.len();
         let current_key = self
             .current_index
             .and_then(|i| self.tracks.get(i))
@@ -217,6 +246,9 @@ impl PlaybackQueue {
         };
 
         self.tracks = remap(&self.tracks);
+        if old_len != self.tracks.len() {
+            self.queue_tail = None;
+        }
         if let Some(orig) = self.original_order.as_ref() {
             self.original_order = Some(remap(orig));
         }
@@ -226,6 +258,14 @@ impl PlaybackQueue {
                 .iter()
                 .position(|t| t.path == path && t.start_offset_ms == off)
         });
+    }
+
+    pub fn total_duration_ms(&self) -> i64 {
+        self.tracks
+            .iter()
+            .filter_map(|track| track.duration_ms)
+            .filter(|d| *d > 0)
+            .sum()
     }
 
     pub fn len(&self) -> usize {
@@ -238,6 +278,8 @@ impl PlaybackQueue {
 
     pub fn play_track_at(&mut self, index: usize) -> Option<&Rc<Track>> {
         if index < self.tracks.len() {
+            self.queue_tail = None;
+            self.undo = None;
             self.current_index = Some(index);
             self.tracks.get(index)
         } else {
@@ -252,7 +294,11 @@ impl PlaybackQueue {
             return self.tracks.get(current);
         }
 
+        self.undo = None;
         let next = current + 1;
+        if self.queue_tail.is_some_and(|end| next + 1 >= end) {
+            self.queue_tail = None;
+        }
         if next < self.tracks.len() {
             self.current_index = Some(next);
             return self.tracks.get(next);
@@ -284,6 +330,8 @@ impl PlaybackQueue {
 
         match self.current_index {
             Some(current) if current > 0 => {
+                self.queue_tail = None;
+                self.undo = None;
                 self.current_index = Some(current - 1);
                 PreviousAction::PreviousTrack(self.tracks.get(current - 1).unwrap().as_ref())
             }
@@ -351,7 +399,9 @@ impl PlaybackQueue {
         if self.shuffle == enabled {
             return;
         }
+        self.undo = None;
         self.shuffle = enabled;
+        self.queue_tail = None;
         if enabled {
             self.apply_shuffle();
         } else {
@@ -361,6 +411,9 @@ impl PlaybackQueue {
 
     pub fn set_repeat(&mut self, mode: RepeatMode) {
         self.repeat = mode;
+        if let Some(saved) = &mut self.undo {
+            saved.repeat = mode;
+        }
     }
 
     pub fn original_order_vec(&self) -> Option<Vec<Rc<Track>>> {
@@ -368,9 +421,12 @@ impl PlaybackQueue {
     }
 
     pub fn restore(&mut self, state: QueueRestore) {
+        self.undo = None;
         self.tracks = state.tracks;
         self.original_order = state.original_order;
-        self.current_index = state.current_index;
+        self.current_index = state.current_index.filter(|i| *i < self.tracks.len());
+        self.queue_tail = state.queue_tail;
+        self.queue_tail = self.pending_end();
         self.shuffle = state.shuffle;
         self.repeat = state.repeat;
         self.source = state.source;
@@ -385,6 +441,7 @@ impl PlaybackQueue {
         if let Some(ref mut original) = self.original_order {
             original.push(track.clone());
         }
+        self.undo = None;
         self.tracks.push(track);
         self.custom = true;
     }
@@ -406,6 +463,7 @@ impl PlaybackQueue {
             if let Some(original) = self.original_order.as_mut() {
                 original.push(track.clone());
             }
+            self.undo = None;
             self.tracks.push(track);
             self.custom = true;
         }
@@ -415,21 +473,13 @@ impl PlaybackQueue {
     /// next", as opposed to [`Self::append_tracks`], which puts them at the end
     /// of the queue.
     ///
-    /// A batch keeps its own internal order, so a multi-select plays in the order
-    /// it was picked. That means a *second* single insert lands in front of the
-    /// first: the most recent "play next" wins, which is what Spotify does and
-    /// what makes the action feel immediate.
+    /// Successive batches preserve insertion order until playback advances past them.
     ///
     /// With nothing playing there is no "after the current one", so this degrades
     /// to appending. Returns how many tracks were actually inserted, so the
     /// caller can avoid claiming to have queued something the dedupe dropped.
     pub fn insert_next(&mut self, tracks: Vec<Rc<Track>>, deduplicate: bool) -> usize {
-        // Note `contains`, not `insert`: the original loop tested against the
-        // live queue, which is not modified until the splice below, so a batch
-        // may legitimately carry the same track twice. `append_tracks` does
-        // dedupe within its batch, because it pushes as it goes — that asymmetry
-        // is old behaviour and is kept deliberately.
-        let seen: HashSet<i64> = if deduplicate {
+        let mut seen: HashSet<i64> = if deduplicate {
             self.tracks.iter().map(|t| t.id).collect()
         } else {
             HashSet::new()
@@ -437,11 +487,12 @@ impl PlaybackQueue {
         let accepted: Vec<Rc<Track>> = tracks
             .into_iter()
             .filter(|track| track.available)
-            .filter(|track| !deduplicate || !seen.contains(&track.id))
+            .filter(|track| !deduplicate || seen.insert(track.id))
             .collect();
         if accepted.is_empty() {
             return 0;
         }
+        self.undo = None;
         // Mirror `append_track`: the shuffled order keeps its own copy, so
         // turning shuffle off later does not lose what was queued.
         if let Some(original) = self.original_order.as_mut() {
@@ -449,15 +500,10 @@ impl PlaybackQueue {
                 original.push(track.clone());
             }
         }
-        let at = self
-            .queue_tail
-            // A stale tail (after a manual reorder or removal) must not insert
-            // past the end of the list.
-            .filter(|tail| *tail <= self.tracks.len())
-            .unwrap_or(match self.current_index {
-                Some(index) => (index + 1).min(self.tracks.len()),
-                None => self.tracks.len(),
-            });
+        let at = self.pending_end().unwrap_or(match self.current_index {
+            Some(index) => (index + 1).min(self.tracks.len()),
+            None => self.tracks.len(),
+        });
         let count = accepted.len();
         self.tracks.splice(at..at, accepted);
         self.queue_tail = Some(at + count);
@@ -465,9 +511,22 @@ impl PlaybackQueue {
         count
     }
 
+    /// Exclusive upper bound of pending Play Next entries.
+    pub fn pending_end(&self) -> Option<usize> {
+        let current = self.current_index?;
+        self.queue_tail
+            .filter(|end| *end > current + 1 && *end <= self.tracks.len())
+    }
+
     pub fn remove_track_at(&mut self, index: usize) -> RemoveOutcome {
         if index >= self.tracks.len() {
             return RemoveOutcome::Unaffected;
+        }
+        self.undo = Some(self.snapshot());
+        if let Some(end) = self.queue_tail
+            && index < end
+        {
+            self.queue_tail = end.checked_sub(1);
         }
         let removed = self.tracks.remove(index);
         self.custom = !self.tracks.is_empty();
@@ -504,6 +563,8 @@ impl PlaybackQueue {
         if from >= len || to >= len || from == to {
             return;
         }
+        self.queue_tail = None;
+        self.undo = Some(self.snapshot());
         let track = self.tracks.remove(from);
         self.tracks.insert(to, track);
         self.custom = true;
@@ -724,7 +785,12 @@ mod tests {
         q.set_tracks(vec![track(1, "/a"), track(2, "/b")]);
 
         q.append_tracks(
-            vec![track(1, "/a"), track(3, "/c"), track(3, "/c"), missing(4, "/d")],
+            vec![
+                track(1, "/a"),
+                track(3, "/c"),
+                track(3, "/c"),
+                missing(4, "/d"),
+            ],
             true,
         );
 
@@ -740,6 +806,46 @@ mod tests {
         assert_eq!(q.len(), 2);
         // Still unavailable-filtered: that is not the dedupe's job.
         assert_eq!(q.tracks_vec()[0].id, 1);
+    }
+
+    #[test]
+    fn play_next_after_advancing_replacing_and_removing() {
+        let mut q = PlaybackQueue::new();
+        q.set_tracks_and_play_at(sample_tracks(5), 0, QueueSource::Unknown);
+        assert_eq!(
+            q.insert_next(vec![track(99, "/x"), track(99, "/x")], true),
+            1
+        );
+        q.next_track();
+        q.next_track();
+        let playing = q.current_track().unwrap().id;
+        q.insert_next(vec![track(100, "/y")], false);
+        assert_eq!(q.current_track().unwrap().id, playing);
+        assert_eq!(q.peek_next().unwrap().id, 100);
+        q.remove_track_at(3);
+        q.insert_next(vec![track(101, "/z")], false);
+        assert_eq!(q.peek_next().unwrap().id, 101);
+        q.set_tracks_and_play_at(sample_tracks(6), 4, QueueSource::Unknown);
+        q.insert_next(vec![track(102, "/a")], false);
+        assert_eq!(q.peek_next().unwrap().id, 102);
+    }
+
+    #[test]
+    fn undo_expires_on_new_queue_edits_and_never_chains() {
+        let mut queue = PlaybackQueue::new();
+        queue.set_tracks_and_play_at(vec![track(1, "a"), track(2, "b")], 0, QueueSource::Unknown);
+        queue.move_track(0, 1);
+        queue.remove_track_at(0);
+        let mut restored = queue.take_undo().unwrap();
+        assert_eq!(restored.current_index(), Some(1));
+        assert!(!restored.can_undo());
+        restored.clear();
+        assert!(restored.can_undo());
+        restored.append_track(track(3, "c"), false);
+        assert!(!restored.can_undo());
+        restored.clear();
+        restored.insert_next(vec![track(4, "d")], true);
+        assert!(!restored.can_undo());
     }
 
     #[test]
@@ -761,7 +867,11 @@ mod tests {
     #[test]
     fn a_second_play_next_lands_behind_the_first() {
         let mut q = PlaybackQueue::new();
-        q.set_tracks_and_play_at(vec![track(1, "/a"), track(2, "/b")], 0, QueueSource::Unknown);
+        q.set_tracks_and_play_at(
+            vec![track(1, "/a"), track(2, "/b")],
+            0,
+            QueueSource::Unknown,
+        );
 
         q.insert_next(vec![track(8, "/y")], false);
         q.insert_next(vec![track(9, "/z")], false);
@@ -818,9 +928,16 @@ mod tests {
     #[test]
     fn a_batch_keeps_its_own_order() {
         let mut q = PlaybackQueue::new();
-        q.set_tracks_and_play_at(vec![track(1, "/a"), track(2, "/b")], 0, QueueSource::Unknown);
+        q.set_tracks_and_play_at(
+            vec![track(1, "/a"), track(2, "/b")],
+            0,
+            QueueSource::Unknown,
+        );
 
-        assert_eq!(q.insert_next(vec![track(8, "/y"), track(9, "/z")], false), 2);
+        assert_eq!(
+            q.insert_next(vec![track(8, "/y"), track(9, "/z")], false),
+            2
+        );
 
         let ids: Vec<i64> = q.tracks_vec().iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![1, 8, 9, 2]);
@@ -840,10 +957,18 @@ mod tests {
     #[test]
     fn play_next_reports_what_it_actually_queued() {
         let mut q = PlaybackQueue::new();
-        q.set_tracks_and_play_at(vec![track(1, "/a"), track(2, "/b")], 0, QueueSource::Unknown);
+        q.set_tracks_and_play_at(
+            vec![track(1, "/a"), track(2, "/b")],
+            0,
+            QueueSource::Unknown,
+        );
 
         assert_eq!(q.insert_next(vec![missing(3, "/c")], false), 0);
-        assert_eq!(q.insert_next(vec![track(1, "/a")], true), 0, "already queued");
+        assert_eq!(
+            q.insert_next(vec![track(1, "/a")], true),
+            0,
+            "already queued"
+        );
         assert_eq!(q.insert_next(vec![track(5, "/e")], false), 1);
 
         let ids: Vec<i64> = q.tracks_vec().iter().map(|t| t.id).collect();
@@ -864,7 +989,9 @@ mod tests {
         q.insert_next(vec![track(9, "/z")], false);
 
         assert_eq!(q.tracks_vec().len(), shuffled_len + 1);
-        let original = q.original_order_vec().expect("shuffle keeps an original order");
+        let original = q
+            .original_order_vec()
+            .expect("shuffle keeps an original order");
         assert!(
             original.iter().any(|t| t.id == 9),
             "the natural order must keep the track too, or unshuffling loses it"
@@ -1419,6 +1546,7 @@ mod tests {
             tracks: sample_tracks(3),
             original_order: None,
             current_index: Some(1),
+            queue_tail: None,
             shuffle: false,
             repeat: RepeatMode::Off,
             source: QueueSource::Unknown,

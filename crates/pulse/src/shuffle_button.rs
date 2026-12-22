@@ -42,6 +42,16 @@ impl Render for ShuffleButton {
         };
         div()
             .id("shuffle_button")
+            .focusable()
+            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .aria_label(tr().shuffle.clone())
+            .aria_toggled(if enabled {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .focus_visible(|s| s.border_2().border_color(Colors::primary(cx)))
             .cursor_pointer()
             .size(px(36.))
             .flex()

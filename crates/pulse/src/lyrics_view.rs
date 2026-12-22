@@ -57,7 +57,8 @@ struct SourceSegment {
     available: bool,
 }
 
-const SEGMENT_ORDER: [&str; 3] = [
+const SEGMENT_ORDER: [&str; 4] = [
+    "imported",
     lyrics_source::LRC,
     lyrics_source::EMBEDDED,
     lyrics_source::LRCLIB,
@@ -80,6 +81,8 @@ pub struct LyricsView {
     can_export: bool,
     is_cue: bool,
     fetching: bool,
+    lookup_error: Option<String>,
+    offset_ms: i32,
     loading: bool,
     not_found: bool,
     current_raw: Option<String>,
@@ -197,6 +200,8 @@ impl LyricsView {
             can_export: false,
             is_cue: false,
             fetching: false,
+            lookup_error: None,
+            offset_ms: 0,
             loading: false,
             not_found: false,
             current_raw: None,
@@ -286,6 +291,17 @@ impl LyricsView {
         self.current_track_id = Some(ctx.id);
         if changed {
             self.reset_display();
+            let session = &cx.global::<SettingsStore>().settings.session;
+            self.offset_ms = session
+                .lyrics_offsets
+                .get(&ctx.id)
+                .copied()
+                .unwrap_or(0)
+                .clamp(-30000, 30000);
+            self.choice = SEGMENT_ORDER
+                .iter()
+                .copied()
+                .find(|s| session.lyric_choices.get(&ctx.id).is_some_and(|c| c == s));
         }
         if self.rows.is_empty() && !self.fetching {
             self.loading = true;
@@ -377,6 +393,15 @@ impl LyricsView {
             return;
         };
         self.choice = Some(source);
+        if let Some(id) = self.current_track_id {
+            let store = cx.global_mut::<SettingsStore>();
+            store
+                .settings
+                .session
+                .lyric_choices
+                .insert(id, source.to_string());
+            let _ = store.save();
+        }
         if segment.available {
             self.show_best(cx);
             return;
@@ -392,6 +417,7 @@ impl LyricsView {
     }
 
     fn kick_fetch(&mut self, ctx: TrackContext, cx: &mut Context<Self>) {
+        self.lookup_error = None;
         self.fetching = true;
         cx.notify();
         let access = self.access.clone();
@@ -415,10 +441,14 @@ impl LyricsView {
                         Ok(None) => access.mark_not_found(id),
                         Err(e) => {
                             log::warn!("lyrics fetch failed for track {}: {}", id, e);
-                            false
+                            return Err(
+                                "Online lookup failed. Check your connection or try again.",
+                            );
                         }
                     };
-                    written.then(|| access.variants(id))
+                    written
+                        .then(|| access.variants(id))
+                        .ok_or("Could not save lyrics. Check storage permissions.")
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -427,8 +457,9 @@ impl LyricsView {
                 }
                 this.fetching = false;
                 match refreshed {
-                    Some(variants) => this.set_variants(variants),
-                    None => {
+                    Ok(variants) => this.set_variants(variants),
+                    Err(message) => {
+                        this.lookup_error = Some(message.into());
                         if this.choice == Some(lyrics_source::LRCLIB) {
                             this.choice = None;
                         }
@@ -441,7 +472,12 @@ impl LyricsView {
     }
 
     fn apply_text(&mut self, raw: &str, source: &str, cx: &mut Context<Self>) {
-        let parsed = lyrics::parse_lrc(raw);
+        let mut parsed = lyrics::parse_lrc(raw);
+        for line in &mut parsed.lines {
+            line.time_ms = line
+                .time_ms
+                .map(|t| t.saturating_add_signed(self.offset_ms));
+        }
         let rows = lyrics_fill::build_rows(&parsed, self.track_duration_ms);
         let rows_changed = rows != self.rows;
         self.synced = parsed.synced;
@@ -481,6 +517,7 @@ impl LyricsView {
     }
 
     fn reset_display(&mut self) {
+        self.lookup_error = None;
         self.clear_content();
         self.not_found = false;
         self.fetching = false;
@@ -721,6 +758,91 @@ impl LyricsView {
         cx.notify();
     }
 
+    fn adjust_offset(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(id) = self.current_track_id else {
+            return;
+        };
+        self.offset_ms = if delta == 0 {
+            0
+        } else {
+            (self.offset_ms + delta).clamp(-30000, 30000)
+        };
+        let store = cx.global_mut::<SettingsStore>();
+        store
+            .settings
+            .session
+            .lyrics_offsets
+            .insert(id, self.offset_ms);
+        let _ = store.save();
+        self.show_best(cx);
+        let next = self.active_for(self.now_ms());
+        self.set_active(next, cx);
+        self.resync(cx);
+    }
+
+    fn import(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.current_track_id else {
+            return;
+        };
+        let access = self.access.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Lyrics", &["lrc", "txt"])
+                .pick_file()
+                .await
+            else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move {
+                    let path = file.path();
+                    anyhow::ensure!(
+                        std::fs::metadata(path)?.len() <= 2_000_000,
+                        "Lyrics file is too large"
+                    );
+                    let raw = std::fs::read_to_string(path)?;
+                    anyhow::ensure!(
+                        !lyrics::parse_lrc(&raw).lines.is_empty(),
+                        "No readable lyrics"
+                    );
+                    anyhow::ensure!(
+                        access.save(id, &raw, "imported"),
+                        "Could not save imported lyrics"
+                    );
+                    Ok::<_, anyhow::Error>(access.variants(id))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.current_track_id != Some(id) {
+                    return;
+                }
+                match result {
+                    Ok(variants) => {
+                        this.lookup_error = None;
+                        this.set_variants(variants);
+                        this.choice = Some("imported");
+                        let store = cx.global_mut::<SettingsStore>();
+                        store
+                            .settings
+                            .session
+                            .lyric_choices
+                            .insert(id, "imported".into());
+                        let _ = store.save();
+                        this.show_best(cx);
+                    }
+                    Err(err) => {
+                        crate::error_bridge::push_background_error(
+                            cx,
+                            "Import lyrics",
+                            err.to_string(),
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn export(&mut self, cx: &mut Context<Self>) {
         if !self.can_export {
             return;
@@ -802,6 +924,7 @@ impl Render for LyricsView {
                 |(ix, segment)| {
                     let source = segment.source;
                     let (icon, tooltip) = match source {
+                        "imported" => ("icons/lyrics-lrc.svg", "Imported lyrics".into()),
                         lyrics_source::LRC => {
                             ("icons/lyrics-lrc.svg", tr().lyrics_source_lrc.clone())
                         }
@@ -956,7 +1079,72 @@ impl Render for LyricsView {
             centered_message(message, muted_foreground).into_any_element()
         };
 
-        v_flex().size_full().child(header).child(body)
+        use gpui_component::{
+            Sizable,
+            button::{Button, ButtonVariants},
+            h_flex,
+        };
+        v_flex()
+            .size_full()
+            .child(header)
+            .when_some(self.lookup_error.clone(), |view, message| {
+                view.child(
+                    div()
+                        .px_3()
+                        .text_xs()
+                        .text_color(Colors::danger(cx))
+                        .child(message),
+                )
+            })
+            .child(body)
+            .when(self.current_track_id.is_some(), |view| {
+                let mut row = h_flex().px_2().py_1().gap_1().justify_center().child(
+                    Button::new("lyrics-import")
+                        .ghost()
+                        .small()
+                        .label("Import")
+                        .tooltip("Import .lrc or text into the library")
+                        .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
+                );
+                if self.online && !self.fetching && (self.not_found || self.lookup_error.is_some())
+                {
+                    row = row.child(Button::new("retry-lyrics").small().label("Retry").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if this.online
+                                && let Some(ctx) = Self::current_context(cx)
+                            {
+                                this.kick_fetch(ctx, cx);
+                            }
+                        }),
+                    ));
+                }
+                if synced {
+                    for (id, delta, label) in [
+                        ("earlier", -100, "−".to_owned()),
+                        ("reset-offset", 0, format!("{:+} ms", self.offset_ms)),
+                        ("later", 100, "+".to_owned()),
+                    ] {
+                        row =
+                            row.child(
+                                Button::new(id)
+                                    .small()
+                                    .ghost()
+                                    .label(label)
+                                    .tooltip(if delta == 0 {
+                                        "Reset lyric timing"
+                                    } else if delta < 0 {
+                                        "100 ms earlier"
+                                    } else {
+                                        "100 ms later"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.adjust_offset(delta, cx)
+                                    })),
+                            );
+                    }
+                }
+                view.child(row)
+            })
     }
 }
 

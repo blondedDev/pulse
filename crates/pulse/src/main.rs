@@ -1,4 +1,3 @@
-
 use audio_output::AudioOutput;
 use gpui::*;
 use gpui_component::*;
@@ -8,12 +7,10 @@ use crate::{
     services::{Services, run_engine_events_bus},
 };
 
+mod acquire;
+pub mod animations;
 pub mod app_menu;
 pub mod audio_settings;
-pub mod animations;
-mod paths;
-mod portable;
-mod acquire;
 mod command_palette;
 pub mod cover_art_cache;
 pub mod cover_backdrop;
@@ -37,22 +34,24 @@ pub mod lyrics_fill;
 pub mod lyrics_view;
 pub mod main_view;
 pub mod media_bridge;
+mod mini;
 pub mod net;
 pub mod next_button;
 pub mod now_playing;
 pub mod onboarding_view;
 pub mod panel_header;
+mod paths;
 pub mod pipewire_alsa_gate;
-pub mod remote_qr;
 pub mod play_button;
 pub mod play_history;
 pub mod playback_opener;
 pub mod playback_queue;
 pub mod playback_status;
-pub mod updater;
 pub mod playlist_popup;
+mod portable;
 pub mod prev_button;
 pub mod queue_view;
+pub mod remote_qr;
 pub mod repeat_button;
 pub mod services;
 pub mod settings_store;
@@ -62,6 +61,7 @@ pub mod single_instance;
 pub mod sleep_timer;
 pub mod tag_editor_view;
 pub mod theme_colors;
+pub mod updater;
 // Tools screen removed: AI prompt, Covers and the standalone Timer page.
 pub mod track_list;
 pub mod track_progress_slider;
@@ -144,7 +144,13 @@ fn usable_monitor_size(cx: &App) -> (f32, f32) {
 fn window_size_for(cx: &App) -> (f32, f32) {
     let (monitor_w, monitor_h) = usable_monitor_size(cx);
     match cx.try_global::<crate::settings_store::SettingsStore>() {
-        Some(store) => store.window_size_for_monitor(monitor_w, monitor_h),
+        Some(store) => store
+            .settings
+            .session
+            .window
+            .filter(|(w, h)| *w >= 760. && *h >= 350.)
+            .map(|(w, h)| (w.min(monitor_w), h.min(monitor_h)))
+            .unwrap_or_else(|| store.window_size_for_monitor(monitor_w, monitor_h)),
         None => crate::settings_store::resolve_window_size(
             crate::settings_store::WindowPreset::default(),
             0.,
@@ -160,10 +166,7 @@ pub(crate) fn build_window_options(cx: &mut App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(
-            px(crate::settings_store::WINDOW_MIN_WIDTH),
-            px(crate::settings_store::WINDOW_MIN_HEIGHT),
-        )),
+        window_min_size: Some(size(px(420.), px(158.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Pulse".into()),
             ..TitleBar::title_bar_options()
@@ -219,27 +222,18 @@ fn open_initial_window(cx: &mut App, run_startup_tasks: bool) {
 }
 
 fn main() {
-    // Before anything reads settings or the library: bring a Pawse 2.x install
-    // forward to the Pulse directory names, then — if this is a portable
-    // AppImage — copy a platform install's settings and library in beside it,
-    // so upgrading does not look like a first run.
-    legacy_migration::migrate_legacy_dirs();
-    if let Some(root) = paths::portable_root() {
-        legacy_migration::migrate_into_portable(&root);
-    }
-
     let single_instance = match single_instance::acquire() {
         single_instance::Acquire::Duplicate => return,
         single_instance::Acquire::First(listener) => listener,
     };
 
+    let preparation = legacy_migration::prepare();
     let app = Application::with_platform(gpui_platform::current_platform(false))
         .with_assets(ui_resources::assets::Assets);
 
     app.run(move |cx| {
-        let log_dir = dirs::data_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("pulse-music")
+        let log_dir = paths::data_dir()
+            .unwrap_or_else(std::env::temp_dir)
             .join("logs");
         let notices = diagnostics::init(diagnostics::Config {
             log_dir,
@@ -259,9 +253,21 @@ fn main() {
         let settings_store = crate::settings_store::SettingsStore::load();
         crate::settings_store::apply_startup_theme(&settings_store, cx);
         cx.set_global(settings_store);
-        let save_executor = cx.background_executor().clone();
-        cx.global_mut::<crate::settings_store::SettingsStore>()
-            .start_background_writer(save_executor);
+        let saves = cx
+            .global_mut::<settings_store::SettingsStore>()
+            .start_background_writer();
+        cx.spawn(async move |cx| {
+            while let Ok(error) = saves.recv_async().await {
+                cx.update(|cx| {
+                    cx.global_mut::<settings_store::SettingsStore>()
+                        .save_failure = error.clone();
+                    if let Some(error) = error {
+                        settings_store::notify_save_error(cx, anyhow::anyhow!("{error}"));
+                    }
+                });
+            }
+        })
+        .detach();
 
         if crate::pipewire_alsa_gate::should_block_startup() {
             cx.on_window_closed(|cx, _| {
@@ -276,7 +282,7 @@ fn main() {
             return;
         }
 
-        let services = match Services::initialize(cx) {
+        let services = match preparation.and_then(|_| Services::initialize(cx)) {
             Ok(services) => services,
             Err(err) => {
                 // No library, no app: show why instead of dying silently. The
@@ -331,6 +337,7 @@ fn main() {
                     tracks,
                     original_order,
                     current_index: stored.current_index,
+                    queue_tail: stored.queue_tail,
                     shuffle: stored.shuffle,
                     repeat: stored.repeat.into(),
                     source: stored.source.into(),
@@ -353,9 +360,12 @@ fn main() {
             let history = crate::play_history::finalize_on_quit(cx);
             crate::discord_bridge::finalize_on_quit(cx);
             let state = cx.global::<Services>().snapshot_playback();
-            let _ = cx
+            if let Err(err) = cx
                 .global_mut::<crate::settings_store::SettingsStore>()
-                .save_playback_blocking(state);
+                .save_playback_blocking(state)
+            {
+                log::error!("Could not save final playback state: {err}");
+            }
             cx.global::<Services>().shutdown();
             diagnostics::flush();
             async move {

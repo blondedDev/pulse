@@ -65,6 +65,16 @@ pub fn write_metadata(path: &Path, edits: &TrackTagEdits) -> anyhow::Result<()> 
     if is_dsd_path(path) {
         anyhow::bail!("editing tags on DSD (DSF/DFF) files is not supported yet");
     }
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        before.is_file() && before.nlink() == 1,
+        "Edit the original, unlinked audio file directly"
+    );
+    anyhow::ensure!(
+        !before.permissions().readonly(),
+        "The audio file is read-only"
+    );
     let mut tagged = lofty::read_from_path(path)?;
 
     let mut tag = match tagged.primary_tag().or_else(|| tagged.first_tag()) {
@@ -77,7 +87,34 @@ pub fn write_metadata(path: &Path, edits: &TrackTagEdits) -> anyhow::Result<()> 
     apply_cover(&mut tag, &edits.cover)?;
 
     tagged.insert_tag(tag);
-    tagged.save_to_path(path, WriteOptions::default())?;
+    // Keep the live file intact until the replacement has been parsed and synced.
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let suffix = format!(
+        ".{}",
+        path.extension().unwrap_or_default().to_string_lossy()
+    );
+    let staged = tempfile::Builder::new()
+        .prefix(".pulse-tags-")
+        .suffix(&suffix)
+        .tempfile_in(folder)?;
+    std::fs::copy(path, staged.path())?;
+    tagged.save_to_path(staged.path(), WriteOptions::default())?;
+    let verified = lofty::read_from_path(staged.path())?;
+    anyhow::ensure!(
+        verified.file_type() == tagged.file_type(),
+        "Audio format changed during edit"
+    );
+    staged.as_file().sync_all()?;
+    let current = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        current.ino() == before.ino()
+            && current.dev() == before.dev()
+            && current.len() == before.len()
+            && current.modified()? == before.modified()?
+            && current.nlink() == 1,
+        "File changed during edit; reload it first"
+    );
+    staged.persist(path)?;
     Ok(())
 }
 

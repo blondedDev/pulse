@@ -83,7 +83,7 @@ pub struct ArtistsView {
     matcher: Matcher,
     is_scanning: bool,
     item_sizes: Rc<Vec<Size<Pixels>>>,
-    scroll_handle: VirtualListScrollHandle,
+    pub(super) scroll_handle: VirtualListScrollHandle,
     _subscription: Subscription,
     _lang_subscription: Subscription,
     _settings_observer: Subscription,

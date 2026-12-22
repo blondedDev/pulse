@@ -53,9 +53,7 @@ impl Drop for RescanHold {
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
     ScanStarted,
-    ScanProgress {
-        scanned: usize,
-    },
+    ScanProgress { scanned: usize },
     ScanComplete,
     CatalogChanged,
     TagsSaved,
@@ -63,18 +61,12 @@ pub enum LibraryEvent {
     ScanIdle,
     ScanSucceeded,
     ScanFailed,
-    ScanFolderUnavailable {
-        folder: String,
-    },
+    ScanFolderUnavailable { folder: String },
     PlaylistsChanged,
-    PlaylistTracksChanged {
-        playlist_id: i64,
-    },
+    PlaylistTracksChanged { playlist_id: i64 },
     QueueChanged,
     PlaybackModeChanged,
-    LyricsChanged {
-        track_id: i64,
-    },
+    LyricsChanged { track_id: i64 },
 }
 
 pub struct LibraryService {
@@ -571,8 +563,12 @@ impl LibraryService {
         artists_grouping: ArtistGrouping,
     ) -> anyhow::Result<Self> {
         let repo = Arc::new(
-            SqliteLibrary::open()
-                .map_err(|err| anyhow::anyhow!("{err}"))?,
+            SqliteLibrary::open_at(
+                crate::paths::library_dir()
+                    .ok_or_else(|| anyhow::anyhow!("No library directory"))?
+                    .join("library.db"),
+            )
+            .map_err(|err| anyhow::anyhow!("{err}"))?,
         );
         // Once per launch, before anything else in this session can write to
         // the database: keep a restorable copy. A failure here is logged and
@@ -713,7 +709,9 @@ impl LibraryService {
 
     /// Tracks sitting directly in `path`, not in its subdirectories.
     pub fn tracks_directly_in_folder(&self, path: &str) -> Vec<music_library::Track> {
-        self.repo.tracks_directly_in_folder(path).unwrap_or_default()
+        self.repo
+            .tracks_directly_in_folder(path)
+            .unwrap_or_default()
     }
 
     /// Tracks sitting directly in `path`, not in its subdirectories.
@@ -778,13 +776,31 @@ impl LibraryService {
                 let baseline = ScanBaseline::capture(&*repo, &folders);
 
                 let lrc_path = audio_path.with_extension("lrc");
-                if let Err(e) = std::fs::write(&lrc_path, &text) {
+                let write = || -> anyhow::Result<()> {
+                    use std::io::Write;
+                    let mut file = tempfile::NamedTempFile::new_in(
+                        lrc_path.parent().unwrap_or_else(|| Path::new(".")),
+                    )?;
+                    file.write_all(text.as_bytes())?;
+                    file.as_file().sync_all()?;
+                    file.persist_noclobber(&lrc_path)?;
+                    Ok(())
+                };
+                if let Err(e) = write() {
+                    diagnostics::notify_error(
+                        "Lyrics export",
+                        format!("Could not create {}: {e}", lrc_path.display()),
+                    );
                     log::error!("Failed to write lyrics file {:?}: {}", lrc_path, e);
                     return;
                 }
                 if let Err(e) =
                     repo.upsert_lyrics(track_id, &text, music_library::lyrics_source::LRC, false)
                 {
+                    diagnostics::notify_error(
+                        "Lyrics export",
+                        format!("The file was saved but the catalog update failed: {e}"),
+                    );
                     log::error!(
                         "Failed to update lyrics after export for {}: {}",
                         track_id,
@@ -936,9 +952,7 @@ impl LibraryService {
         since: Option<u64>,
         limit: usize,
     ) -> music_library::ListeningStats {
-        self.repo
-            .listening_stats(since, limit)
-            .unwrap_or_default()
+        self.repo.listening_stats(since, limit).unwrap_or_default()
     }
 
     pub fn add_tracks_to_playlist(&self, playlist_id: i64, track_ids: &[i64]) {

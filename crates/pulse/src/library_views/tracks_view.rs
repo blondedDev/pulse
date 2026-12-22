@@ -68,7 +68,7 @@ pub struct TracksView {
     matcher: Matcher,
     items: Vec<TrackItem>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
-    scroll_handle: VirtualListScrollHandle,
+    pub(super) scroll_handle: VirtualListScrollHandle,
     album_info: Entity<AlbumInfo>,
     current_track_id: Option<i64>,
     is_playing: bool,
@@ -426,10 +426,9 @@ fn track_row(
         .border_b(px(1.))
         .border_color(p.border)
         .when(is_current, |s| crate::track_list::current_row(s, cx))
-        .when(
-            !is_current && view.selection.contains(track_id),
-            |s| s.bg(crate::track_list::selected_row_bg(cx)),
-        )
+        .when(!is_current && view.selection.contains(track_id), |s| {
+            s.bg(crate::track_list::selected_row_bg(cx))
+        })
         .hover(|style| style.bg(p.list_hover))
         .child(if is_current {
             let icon = if view.is_playing {
@@ -467,7 +466,12 @@ fn track_row(
             el.child(add_to_playlist_button(track_id, &p.buttons))
         })
         .child(track_duration(cx, row.base.duration.clone()))
-        .child(play_next_button(track_for_queue.clone(), 26., 16., &p.buttons))
+        .child(play_next_button(
+            track_for_queue.clone(),
+            26.,
+            16.,
+            &p.buttons,
+        ))
         .child(add_to_queue_button(track_for_queue, 26., 16., &p.buttons))
         .id(ElementId::Integer(track_id as u64))
         .on_hover(move |hovered: &bool, _, cx| {

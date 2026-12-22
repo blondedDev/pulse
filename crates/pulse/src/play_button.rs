@@ -121,6 +121,11 @@ impl Render for PlayButton {
 
         div()
             .id("play_button")
+            .focusable()
+            .tab_stop(true)
+            .role(gpui::Role::Button)
+            .aria_label(tooltip_text.clone())
+            .focus_visible(|s| s.border_2().border_color(Colors::primary(cx)))
             .cursor_pointer()
             .size(px(36.))
             .flex()

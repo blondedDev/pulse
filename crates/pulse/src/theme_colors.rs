@@ -1,6 +1,73 @@
 use gpui::{App, Hsla};
 use gpui_component::ActiveTheme;
 
+/// One base scheme. Cover tint is derived from these semantic roles.
+pub(crate) fn tokyo_night(c: &mut gpui_component::theme::ThemeColor) {
+    let color = |hex| Hsla::from(gpui::rgb(hex));
+    c.background = color(0x1a1b26);
+    c.title_bar = color(0x1a1b26);
+    c.list = color(0x1a1b26);
+    c.table = color(0x1a1b26);
+    c.sidebar = color(0x1a1b26);
+    c.status_bar = color(0x1a1b26);
+    c.tab_bar = color(0x1a1b26);
+    c.primary_foreground = color(0x1a1b26);
+    c.button_primary_foreground = color(0x1a1b26);
+    c.group_box = color(0x24283b);
+    c.popover = color(0x24283b);
+    c.secondary = color(0x24283b);
+    c.muted = color(0x24283b);
+    c.button = color(0x24283b);
+    c.button_secondary = color(0x24283b);
+    c.tab = color(0x24283b);
+    c.list_hover = color(0x24283b);
+    c.table_hover = color(0x24283b);
+    c.sidebar_accent = color(0x24283b);
+    c.list_active = color(0x292e42);
+    c.table_active = color(0x292e42);
+    c.accent = color(0x292e42);
+    c.tab_active = color(0x292e42);
+    c.button_hover = color(0x292e42);
+    c.secondary_hover = color(0x292e42);
+    c.button_secondary_hover = color(0x292e42);
+    c.border = color(0x3b4261);
+    c.input = color(0x3b4261);
+    c.title_bar_border = color(0x3b4261);
+    c.list_active_border = color(0x3b4261);
+    c.sidebar_border = color(0x3b4261);
+    c.window_border = color(0x3b4261);
+    c.table_row_border = color(0x3b4261);
+    c.foreground = color(0xc0caf5);
+    c.group_box_foreground = color(0xc0caf5);
+    c.popover_foreground = color(0xc0caf5);
+    c.accent_foreground = color(0xc0caf5);
+    c.secondary_foreground = color(0xc0caf5);
+    c.button_foreground = color(0xc0caf5);
+    c.button_secondary_foreground = color(0xc0caf5);
+    c.sidebar_foreground = color(0xc0caf5);
+    c.tab_active_foreground = color(0xc0caf5);
+    c.muted_foreground = color(0xa9b1d6);
+    c.tab_foreground = color(0xa9b1d6);
+    c.primary = color(0x7aa2f7);
+    c.button_primary = color(0x7aa2f7);
+    c.ring = color(0x7aa2f7);
+    c.link = color(0x7aa2f7);
+    c.caret = color(0x7aa2f7);
+    c.drag_border = color(0x7aa2f7);
+    c.progress_bar = color(0x7aa2f7);
+    c.slider_bar = color(0x7aa2f7);
+    c.sidebar_primary = color(0x7aa2f7);
+    c.info = color(0x7aa2f7);
+    c.primary_hover = color(0x89b4fa);
+    c.button_primary_hover = color(0x89b4fa);
+    c.link_hover = color(0x89b4fa);
+    c.primary_active = color(0xbb9af7);
+    c.button_primary_active = color(0xbb9af7);
+    c.success = color(0x9ece6a);
+    c.warning = color(0xe0af68);
+    c.danger = color(0xf7768e);
+}
+
 pub struct Colors;
 
 impl Colors {

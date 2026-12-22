@@ -6,25 +6,21 @@ use audio_engine::EngineEvent;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, App, ClickEvent, Context, Div, ElementId, EventEmitter, FontWeight, Hsla, Image,
-    ImageFormat,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
+    ImageFormat, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
+    Render, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Subscription, Window,
     anchored, deferred, div, point, px, size, svg,
 };
 use gpui_component::{
-    VirtualListScrollHandle,
-    h_flex,
+    VirtualListScrollHandle, h_flex,
     scroll::{ScrollableElement, ScrollbarAxis},
     tooltip::Tooltip,
     v_flex, v_virtual_list,
 };
 
-
 use crate::theme_colors::Colors;
 use crate::track_list::{
     ROW_HOVER_GROUP, RowButtonColors, TrackRowBase, add_to_playlist_button, add_to_queue_button,
-    append_album_to_queue, append_tracks_to_queue, fmt_track_num, play_next_button,
-    track_duration,
+    append_album_to_queue, append_tracks_to_queue, fmt_track_num, play_next_button, track_duration,
 };
 use nucleo_matcher::{Config, Matcher};
 use ui_components::cover_thumb::{cover_fade_id, cover_thumb_fading};
@@ -99,14 +95,21 @@ enum ItemKind {
 }
 
 enum Scope {
-    Artist { id: i64, grouping: ArtistGrouping },
+    Artist {
+        id: i64,
+        grouping: ArtistGrouping,
+    },
     /// Every track at or below the folder.
-    Folder { path: String },
+    Folder {
+        path: String,
+    },
     /// Only the tracks sitting in the folder itself, not in its
     /// subdirectories. Used by the folder browser's "tracks in this folder"
     /// row, which exists so those files are not hidden by the subdirectory
     /// list.
-    FolderDirect { path: String },
+    FolderDirect {
+        path: String,
+    },
 }
 
 impl Scope {
@@ -140,7 +143,7 @@ pub struct GroupedTracksView {
     groups: Vec<AlbumGroup>,
     items: Vec<ItemKind>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
-    scroll_handle: VirtualListScrollHandle,
+    pub(super) scroll_handle: VirtualListScrollHandle,
     filter: String,
     matcher: Matcher,
     current_track_id: Option<i64>,
@@ -312,7 +315,9 @@ impl GroupedTracksView {
                 if group.cover.is_some() {
                     continue;
                 }
-                let Some(id) = group.cover_art_id else { continue };
+                let Some(id) = group.cover_art_id else {
+                    continue;
+                };
                 if let Some(image) = cache.peek_small(Some(id)) {
                     group.cover = Some(image);
                 } else if !self.covers_in_flight.contains(&id)
@@ -526,9 +531,7 @@ impl GroupedTracksView {
     fn empty_message(&self) -> SharedString {
         match self.scope {
             Scope::Artist { .. } => tr().no_tracks_for_artist.clone(),
-            Scope::Folder { .. } | Scope::FolderDirect { .. } => {
-                tr().no_tracks_in_folder.clone()
-            }
+            Scope::Folder { .. } | Scope::FolderDirect { .. } => tr().no_tracks_in_folder.clone(),
         }
     }
 }
@@ -1056,10 +1059,9 @@ fn artist_track_row(
         .border_b(px(1.))
         .border_color(p.border)
         .when(is_current, |s| crate::track_list::current_row(s, cx))
-        .when(
-            !is_current && view.selection.contains(track_id),
-            |s| s.bg(crate::track_list::selected_row_bg(cx)),
-        )
+        .when(!is_current && view.selection.contains(track_id), |s| {
+            s.bg(crate::track_list::selected_row_bg(cx))
+        })
         .hover(|s| s.bg(p.list_hover))
         .child(leading)
         .child(
@@ -1081,7 +1083,12 @@ fn artist_track_row(
             el.child(add_to_playlist_button(track_id, &p.buttons))
         })
         .child(track_duration(cx, track.base.duration.clone()))
-        .child(play_next_button(track_for_queue.clone(), 26., 16., &p.buttons))
+        .child(play_next_button(
+            track_for_queue.clone(),
+            26.,
+            16.,
+            &p.buttons,
+        ))
         .child(add_to_queue_button(track_for_queue, 26., 16., &p.buttons))
         // A folder row is one *file*, and one song adopted from two folders is
         // two rows with the same id, so the index has to name the row.

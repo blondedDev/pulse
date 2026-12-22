@@ -1,7 +1,6 @@
 use gpui::App;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions, Name, prelude::*};
 
-const SOCKET_NAME: &str = "dev.pulse.app.sock";
 const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 16;
 
 pub enum Acquire {
@@ -10,7 +9,11 @@ pub enum Acquire {
 }
 
 fn socket_name() -> std::io::Result<Name<'static>> {
-    SOCKET_NAME.to_ns_name::<GenericNamespaced>()
+    use sha2::{Digest, Sha256};
+    let root = crate::paths::data_dir().unwrap_or_default();
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let id = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    format!("dev.pulse.{id:x}").to_ns_name::<GenericNamespaced>()
 }
 
 pub fn acquire() -> Acquire {

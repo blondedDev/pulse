@@ -235,6 +235,7 @@ impl Services {
                 .original_order_vec()
                 .map(|v| v.iter().map(queue_ref).collect()),
             current_index: queue.current_index(),
+            queue_tail: queue.pending_end(),
             position_ms: self.current_position_ms.load(Ordering::Relaxed),
             shuffle: queue.shuffle(),
             repeat: queue.repeat().into(),
@@ -588,7 +589,33 @@ pub fn play_queue_index(cx: &mut App, index: usize) {
     }
 }
 
-fn remove_queue_index(cx: &mut App, index: usize) {
+pub fn undo_queue(cx: &mut App) {
+    let services = cx.global::<Services>();
+    let Some(queue) = services.playback_queue.borrow_mut().take_undo() else {
+        return;
+    };
+    let old = services
+        .playback_queue
+        .borrow()
+        .current_track()
+        .map(|t| t.id);
+    let restored = queue.current_track().cloned();
+    services.playback_queue.replace(queue);
+    if old != restored.as_ref().map(|t| t.id) {
+        if let Some(track) = restored {
+            if services.is_playing.load(Ordering::Relaxed) {
+                services.play_track(&track, cx);
+            } else {
+                services.load_track(&track, cx);
+            }
+        } else {
+            services.stop_playback();
+        }
+    }
+    queue_mutated(cx);
+}
+
+pub fn remove_queue_index(cx: &mut App, index: usize) {
     let services = cx.global::<Services>();
     let outcome = services.playback_queue.borrow_mut().remove_track_at(index);
     match outcome {
@@ -608,7 +635,7 @@ fn remove_queue_index(cx: &mut App, index: usize) {
     queue_mutated(cx);
 }
 
-fn move_queue_index(cx: &mut App, from: usize, to: usize) {
+pub fn move_queue_index(cx: &mut App, from: usize, to: usize) {
     cx.global::<Services>()
         .playback_queue
         .borrow_mut()
@@ -618,7 +645,7 @@ fn move_queue_index(cx: &mut App, from: usize, to: usize) {
 
 /// The same thing the desktop's trash button does: drop the queue, stop, and
 /// tell every client.
-fn clear_queue(cx: &mut App) {
+pub fn clear_queue(cx: &mut App) {
     let services = cx.global::<Services>();
     services.playback_queue.borrow_mut().clear();
     services.current_position_ms.store(0, Ordering::Relaxed);
@@ -679,14 +706,12 @@ fn apply_remote_command(cx: &mut App, command: pulse_remote::Command) {
         pulse_remote::Command::QueueFolder { path } => queue_folder(cx, &path),
         pulse_remote::Command::PlayAlbum { album_id } => play_album(cx, album_id),
         pulse_remote::Command::QueueAlbum { album_id } => queue_album(cx, album_id),
-        pulse_remote::Command::PlayAlbumTrack {
-            album_id,
-            track_id,
-        } => play_album_track(cx, album_id, track_id),
-        pulse_remote::Command::QueueAlbumTrack {
-            album_id,
-            track_id,
-        } => queue_album_track(cx, album_id, track_id),
+        pulse_remote::Command::PlayAlbumTrack { album_id, track_id } => {
+            play_album_track(cx, album_id, track_id)
+        }
+        pulse_remote::Command::QueueAlbumTrack { album_id, track_id } => {
+            queue_album_track(cx, album_id, track_id)
+        }
         pulse_remote::Command::PlayAllTrack { track_id } => play_all_track(cx, track_id),
         pulse_remote::Command::QueueAllTrack { track_id } => queue_all_track(cx, track_id),
         pulse_remote::Command::PlayRecentTrack { track_id } => play_recent_track(cx, track_id),
@@ -923,9 +948,8 @@ fn queue_all_track(cx: &mut App, track_id: i64) {
     let track = cx
         .global::<Services>()
         .library
-        .all_tracks()
-        .into_iter()
-        .find(|t| t.id == track_id);
+        .tracks_by_ids(&[track_id])
+        .pop();
     if let Some(track) = track {
         crate::track_list::append_tracks_to_queue(vec![Rc::new(track)], cx);
     }
@@ -995,9 +1019,8 @@ fn play_next_track(cx: &mut App, track_id: i64) {
     let track = cx
         .global::<Services>()
         .library
-        .all_tracks()
-        .into_iter()
-        .find(|t| t.id == track_id);
+        .tracks_by_ids(&[track_id])
+        .pop();
     if let Some(track) = track {
         crate::track_list::play_tracks_next(vec![Rc::new(track)], cx);
     }
@@ -1417,6 +1440,59 @@ mod tests {
     /// The whole point of storing a locator instead of a snapshot: a queue entry
     /// comes back as the *current* catalog row, and an entry the catalog cannot
     /// answer for still occupies its slot.
+    #[test]
+    fn queued_song_survives_shutdown_and_library_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        let (lib, ids) = repo_with(
+            &home,
+            &[
+                "/sample/Alpha.flac",
+                "/sample/Beta.flac",
+                "/sample/Gamma.flac",
+            ],
+        );
+        let tracks = lib
+            .tracks_by_ids(&ids)
+            .unwrap()
+            .into_iter()
+            .map(Rc::new)
+            .collect::<Vec<_>>();
+        let mut queue = crate::playback_queue::PlaybackQueue::new();
+        queue.set_tracks_and_play_at(
+            vec![tracks[0].clone(), tracks[2].clone()],
+            0,
+            crate::playback_queue::QueueSource::Unknown,
+        );
+        queue.insert_next(vec![tracks[1].clone()], true);
+        let path = home.path().join("settings.json");
+        let mut store = crate::settings_store::SettingsStore::load_from(path.clone());
+        store.settings.session.queue = true;
+        store.settings.session.filter = "Alpha".into();
+        store.start_background_writer();
+        store
+            .save_playback_blocking(crate::settings_store::PlaybackState {
+                queue: queue.tracks_vec().iter().map(queue_ref).collect(),
+                current_index: queue.current_index(),
+                queue_tail: queue.pending_end(),
+                position_ms: 1234,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(lib);
+        let repo = SqliteLibrary::open_at(home.path().join("library.db")).unwrap();
+        let restored = crate::settings_store::SettingsStore::load_from(path);
+        let saved = restored.playback();
+        let rows = restore_queue(&saved.queue, &repo);
+        assert_eq!(
+            rows.iter().map(|t| t.id).collect::<Vec<_>>(),
+            tracks.iter().map(|t| t.id).collect::<Vec<_>>()
+        );
+        assert!(restored.settings.session.queue);
+        assert_eq!(restored.settings.session.filter, "Alpha");
+        assert_eq!(saved.queue_tail, Some(2));
+        assert_eq!(saved.position_ms, 1234);
+    }
+
     #[test]
     fn a_restored_queue_resolves_by_id_then_path_then_gives_up_gracefully() {
         let dir = tempfile::tempdir().unwrap();

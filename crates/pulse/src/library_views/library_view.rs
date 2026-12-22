@@ -6,9 +6,7 @@ use gpui_component::v_flex;
 
 use crate::library_views::albums_view::{AlbumSelectedEvent, AlbumsView, OpenLibrarySettings};
 use crate::library_views::artists_view::{ArtistSelectedEvent, ArtistsView};
-use crate::library_views::folders_view::{
-    FolderSelectedEvent, FolderTracksRequested, FoldersView,
-};
+use crate::library_views::folders_view::{FolderSelectedEvent, FolderTracksRequested, FoldersView};
 use crate::library_views::grouped_tracks_view::GroupedTracksView;
 use crate::library_views::playlist_tracks_view::PlaylistTracksView;
 use crate::library_views::playlists_view::{PlaylistSelectedEvent, PlaylistsView};
@@ -27,7 +25,7 @@ pub enum LibraryViewEvent {
     OpenLibrarySettings,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LibraryRootTab {
     Albums,
     Artists,
@@ -125,8 +123,8 @@ enum NavEntry {
 }
 
 /// How to reopen a frame that was popped off the navigation stack.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RedoTarget {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RedoTarget {
     Album(i64),
     Artist(i64),
     /// A folder path, one drill-down level.
@@ -244,7 +242,8 @@ impl LibraryView {
             },
         );
 
-        let settings_subscriptions = [            cx.subscribe(&albums_view, |_, _, _: &OpenLibrarySettings, cx| {
+        let settings_subscriptions = [
+            cx.subscribe(&albums_view, |_, _, _: &OpenLibrarySettings, cx| {
                 cx.emit(LibraryViewEvent::OpenLibrarySettings);
             }),
             cx.subscribe(&artists_view, |_, _, _: &OpenLibrarySettings, cx| {
@@ -313,6 +312,48 @@ impl LibraryView {
         }
     }
 
+    pub fn active_scroll(&self, cx: &gpui::App) -> Option<gpui::ScrollHandle> {
+        let handle = match self.stack.last()? {
+            NavEntry::Root(LibraryRootTab::Albums) => &self.albums_view.read(cx).scroll_handle,
+            NavEntry::Root(LibraryRootTab::Artists) => &self.artists_view.read(cx).scroll_handle,
+            NavEntry::Root(LibraryRootTab::Playlists) => {
+                &self.playlists_view.read(cx).scroll_handle
+            }
+            NavEntry::Root(LibraryRootTab::Folders) => {
+                &self.folders.as_ref()?.view.read(cx).scroll_handle
+            }
+            NavEntry::Root(LibraryRootTab::AllTracks) => {
+                &self.all_tracks_view.as_ref()?.read(cx).scroll_handle
+            }
+            NavEntry::Root(LibraryRootTab::Rewind) => return None,
+            NavEntry::AlbumTracks { view, .. } => &view.read(cx).scroll_handle,
+            NavEntry::ArtistTracks { view, .. } | NavEntry::FolderTracks { view, .. } => {
+                &view.read(cx).scroll_handle
+            }
+            NavEntry::PlaylistTracks { view, .. } => &view.read(cx).scroll_handle,
+            NavEntry::FolderLevel { view, .. } => &view.read(cx).scroll_handle,
+        };
+        Some(handle.base_handle().clone())
+    }
+
+    pub fn session_target(&self) -> Option<RedoTarget> {
+        self.stack.last().and_then(NavEntry::redo_target)
+    }
+
+    pub fn resume_target(
+        &mut self,
+        target: RedoTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            RedoTarget::Album(id) => self.navigate_to_album(id, cx),
+            RedoTarget::Artist(id) => self.navigate_to_artist(id, None, cx),
+            RedoTarget::Playlist(id) => self.navigate_to_playlist(id, window, cx),
+            RedoTarget::Folder(path) => self.open_folder_path(path, cx),
+        }
+    }
+
     pub fn is_drilled_in(&self) -> bool {
         self.stack.len() > 1
     }
@@ -347,12 +388,7 @@ impl LibraryView {
         }
     }
 
-    pub fn select_tab(
-        &mut self,
-        tab: LibraryRootTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn select_tab(&mut self, tab: LibraryRootTab, window: &mut Window, cx: &mut Context<Self>) {
         let same_root =
             self.stack.len() == 1 && matches!(self.stack[0], NavEntry::Root(t) if t == tab);
         if same_root {
@@ -413,9 +449,7 @@ impl LibraryView {
             Some(NavEntry::FolderLevel { view, .. }) => {
                 view.update(cx, |v, cx| v.set_filter(query, cx));
             }
-            Some(
-                NavEntry::ArtistTracks { view, .. } | NavEntry::FolderTracks { view, .. },
-            ) => {
+            Some(NavEntry::ArtistTracks { view, .. } | NavEntry::FolderTracks { view, .. }) => {
                 view.update(cx, |v, cx| v.set_filter(query, cx));
             }
             Some(NavEntry::PlaylistTracks { view, .. }) => {
@@ -590,11 +624,7 @@ impl LibraryView {
 
     /// Open a folder's tracks directly, without asking whether it also has
     /// subdirectories. This is what the "Tracks in this folder" row does.
-    fn open_folder_tracks(
-        &mut self,
-        folder: music_library::FolderSummary,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_folder_tracks(&mut self, folder: music_library::FolderSummary, cx: &mut Context<Self>) {
         let view = cx.new(|cx| GroupedTracksView::folder_direct(&folder, cx));
         let subs = Self::grouped_tracks_subscriptions(&view, cx);
         self.redo.abandon();
@@ -741,39 +771,41 @@ impl Render for LibraryView {
                 let key = self.stack.len() as u64 * 100
                     + self.current_tab().map(|tab| tab as u64).unwrap_or(99);
                 let content = match self.stack.last() {
-                Some(NavEntry::Root(LibraryRootTab::Albums)) => {
-                    v_flex().size_full().child(self.albums_view.clone())
-                }
-                Some(NavEntry::Root(LibraryRootTab::Artists)) => {
-                    v_flex().size_full().child(self.artists_view.clone())
-                }
-                Some(NavEntry::Root(LibraryRootTab::Folders)) => match &self.folders {
-                    Some(folders) => v_flex().size_full().child(folders.view.clone()),
-                    None => v_flex().size_full(),
-                },
-                Some(NavEntry::Root(LibraryRootTab::Playlists)) => {
-                    v_flex().size_full().child(self.playlists_view.clone())
-                }
-                Some(NavEntry::Root(LibraryRootTab::Rewind)) => match &self.rewind_view {
-                    Some(rewind) => v_flex().size_full().child(rewind.clone()),
-                    None => v_flex().size_full(),
-                },
-                Some(NavEntry::Root(LibraryRootTab::AllTracks)) => match &self.all_tracks_view {
-                    Some(all_tracks) => v_flex().size_full().child(all_tracks.clone()),
-                    None => v_flex().size_full(),
-                },
-                Some(NavEntry::AlbumTracks { view, .. }) => {
-                    v_flex().size_full().child(view.clone())
-                }
-                Some(NavEntry::FolderLevel { view, .. }) => {
-                    v_flex().size_full().child(view.clone())
-                }
-                Some(NavEntry::ArtistTracks { view, .. } | NavEntry::FolderTracks { view, .. }) => {
-                    v_flex().size_full().child(view.clone())
-                }
-                Some(NavEntry::PlaylistTracks { view, .. }) => {
-                    v_flex().size_full().child(view.clone())
-                }
+                    Some(NavEntry::Root(LibraryRootTab::Albums)) => {
+                        v_flex().size_full().child(self.albums_view.clone())
+                    }
+                    Some(NavEntry::Root(LibraryRootTab::Artists)) => {
+                        v_flex().size_full().child(self.artists_view.clone())
+                    }
+                    Some(NavEntry::Root(LibraryRootTab::Folders)) => match &self.folders {
+                        Some(folders) => v_flex().size_full().child(folders.view.clone()),
+                        None => v_flex().size_full(),
+                    },
+                    Some(NavEntry::Root(LibraryRootTab::Playlists)) => {
+                        v_flex().size_full().child(self.playlists_view.clone())
+                    }
+                    Some(NavEntry::Root(LibraryRootTab::Rewind)) => match &self.rewind_view {
+                        Some(rewind) => v_flex().size_full().child(rewind.clone()),
+                        None => v_flex().size_full(),
+                    },
+                    Some(NavEntry::Root(LibraryRootTab::AllTracks)) => {
+                        match &self.all_tracks_view {
+                            Some(all_tracks) => v_flex().size_full().child(all_tracks.clone()),
+                            None => v_flex().size_full(),
+                        }
+                    }
+                    Some(NavEntry::AlbumTracks { view, .. }) => {
+                        v_flex().size_full().child(view.clone())
+                    }
+                    Some(NavEntry::FolderLevel { view, .. }) => {
+                        v_flex().size_full().child(view.clone())
+                    }
+                    Some(
+                        NavEntry::ArtistTracks { view, .. } | NavEntry::FolderTracks { view, .. },
+                    ) => v_flex().size_full().child(view.clone()),
+                    Some(NavEntry::PlaylistTracks { view, .. }) => {
+                        v_flex().size_full().child(view.clone())
+                    }
                     None => v_flex().size_full(),
                 };
                 crate::animations::fade_in(

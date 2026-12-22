@@ -17,8 +17,17 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directory `PULSE_HOME` points at, if it is set.
-fn env_root() -> Option<PathBuf> {
+/// A separate imported library never replaces an existing portable database.
+pub fn library_dir() -> Option<PathBuf> {
+    let dir = data_dir()?;
+    if dir.join("use-imported-library").is_file() {
+        Some(dir.join("imported"))
+    } else {
+        Some(dir)
+    }
+}
+
+pub fn env_root() -> Option<PathBuf> {
     std::env::var_os("PULSE_HOME")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
@@ -31,6 +40,9 @@ fn env_root() -> Option<PathBuf> {
 /// run, and silently failing to save settings is worse than falling back to the
 /// platform layout.
 pub fn portable_root() -> Option<PathBuf> {
+    if env_root().is_some() {
+        return None;
+    }
     let appimage = std::env::var_os("APPIMAGE")?;
     portable_root_for(Path::new(&appimage))
 }
@@ -43,7 +55,15 @@ fn override_root() -> Option<PathBuf> {
 
 /// Settings, and anything else that is configuration.
 pub fn config_dir() -> Option<PathBuf> {
-    override_root().or_else(|| dirs::config_dir().map(|base| base.join("pulse-music")))
+    override_root()
+        .map(|root| {
+            if root.join("use-imported-library").is_file() {
+                root.join("imported")
+            } else {
+                root
+            }
+        })
+        .or_else(|| dirs::config_dir().map(|base| base.join("pulse-music")))
 }
 
 /// The library database, and anything else that is data.
@@ -54,11 +74,13 @@ pub fn data_dir() -> Option<PathBuf> {
 /// Cache. Never part of an export, but it follows `PULSE_HOME` so a portable
 /// copy does not write into the host's cache either.
 pub fn cache_dir() -> PathBuf {
-    override_root().unwrap_or_else(|| {
-        dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("pulse-music")
-    })
+    override_root()
+        .map(|root| root.join("cache"))
+        .unwrap_or_else(|| {
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("pulse-music")
+        })
 }
 
 /// The portable root for a given AppImage path, created if it is missing.
@@ -68,6 +90,11 @@ pub fn cache_dir() -> PathBuf {
 fn portable_root_for(appimage: &Path) -> Option<PathBuf> {
     let root = appimage.parent()?.join("data");
     std::fs::create_dir_all(&root).ok()?;
+    rustix::fs::access(
+        &root,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .ok()?;
     Some(root)
 }
 
@@ -92,7 +119,10 @@ mod tests {
 
         let root = portable_root_for(&appimage).expect("a writable folder");
         assert_eq!(root, dir.join("data"));
-        assert!(root.is_dir(), "the data folder is created for the first run");
+        assert!(
+            root.is_dir(),
+            "the data folder is created for the first run"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

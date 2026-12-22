@@ -674,14 +674,28 @@ fn calculate_volume_scaled(volume: f32) -> f32 {
 mod tests {
     use cpal::traits::HostTrait;
 
-    fn make_test_device() -> (Arc<cpal::Host>, Arc<cpal::Device>) {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| AudioError::DeviceNotFound("default".to_string()))
-            .unwrap();
-
-        (Arc::new(host), Arc::new(device))
+    fn make_test_device() -> Option<(Arc<cpal::Host>, Arc<cpal::Device>)> {
+        let host = Arc::new(cpal::default_host());
+        let device = Arc::new(host.default_output_device()?);
+        let probe = CpalOutputStream::new(
+            make_test_buffer(),
+            make_test_config(),
+            SelectedOutputDevice {
+                host: host.clone(),
+                device: device.clone(),
+            },
+            Arc::new(Levels::new()),
+        );
+        match probe {
+            Ok(stream) => {
+                drop(stream);
+                Some((host, device))
+            }
+            Err(error) => {
+                eprintln!("skipping: no usable default audio output device ({error})");
+                None
+            }
+        }
     }
 
     fn make_test_config() -> OutputConfig {
@@ -713,7 +727,9 @@ mod tests {
 
     #[test]
     fn test_default_output() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output = CpalOutputStream::new(
             make_test_buffer(),
@@ -726,7 +742,9 @@ mod tests {
 
     #[test]
     fn test_device_lost_flag_is_edge_triggered() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(
@@ -766,7 +784,9 @@ mod tests {
 
     #[test]
     fn test_pause_resume() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(
@@ -789,7 +809,9 @@ mod tests {
 
     #[test]
     fn test_write_when_paused() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(
@@ -809,7 +831,9 @@ mod tests {
 
     #[test]
     fn test_clear() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(
@@ -831,7 +855,9 @@ mod tests {
 
     #[test]
     fn test_pause_silences_and_release_keeps_it_paused() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(
@@ -860,7 +886,9 @@ mod tests {
 
     #[test]
     fn test_release_leaves_playing_stream_alone() {
-        let (h, d) = make_test_device();
+        let Some((h, d)) = make_test_device() else {
+            return;
+        };
         let selected_device = SelectedOutputDevice { host: h, device: d };
         let output =
             CpalOutputStream::new(

@@ -27,8 +27,7 @@ jobs:
         run: npm ci && npm run check && npm run build
       - name: Verify Rust and local playback fixtures
         run: |
-          make generate
           useradd -m tester
-          chown -R tester:tester "$GITHUB_WORKSPACE"
-          runuser -u tester -- cargo clippy --locked --workspace --all-targets -- -D warnings
-          runuser -u tester -- cargo test --locked --workspace
+          mkdir -p /tmp/pulse-ci/{config,data,cache,cargo}
+          chown -R tester:tester "$GITHUB_WORKSPACE" /tmp/pulse-ci
+          runuser -u tester -- env             HOME=/home/tester             XDG_CONFIG_HOME=/tmp/pulse-ci/config             XDG_DATA_HOME=/tmp/pulse-ci/data             XDG_CACHE_HOME=/tmp/pulse-ci/cache             CARGO_HOME=/tmp/pulse-ci/cargo             sh -c 'make generate && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace'

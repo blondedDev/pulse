@@ -14,7 +14,7 @@
 # After a new release: bump pkgver, refresh sha256sums (`updpkgsums` while in
 # this directory), then `makepkg -f`.
 pkgname=pulse-appimage
-pkgver=5.9.1
+pkgver=6.0.0
 pkgrel=1
 pkgdesc="Local-first music player, packaged as its self-contained AppImage"
 arch=('x86_64')
@@ -30,8 +30,8 @@ source=(
     "pulse.desktop"
     "pulse"
 )
-sha256sums=('48d3020754c8209cf340ca9aaf7b16773760b4a9ba4ff69375a0bba8998e05d7'
-            '09dcb2c15812df6a4501667132cb75ad31a62c59e520d160a70d008b8299b9ed'
+sha256sums=('a6541fe45e22b0b082d1ecd34f176238575def08bdd88caca30866034710074b'
+            '76fdfbb0fea2eada6b261aea1767c67cf17802bd640d626267418bb266556947'
             '0ef2b955cd421f6cdfa8a8d288510ad98e950478cd4b02ee51a78602171fa632'
             '02ccb3583df65b417d1bb1578974582f2664e288e44f78240dd89ec9a370750b')
 backup=('home/blonded/Applications/Pulse/Pulse.AppImage')
